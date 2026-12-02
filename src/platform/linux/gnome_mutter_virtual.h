@@ -25,6 +25,12 @@ vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height,
 /// Stops the Mutter ScreenCast session and PipeWire stream, removing the virtual monitor.
 void vmoni_gnome_virtual_destroy(vmoni_gnome_virtual *session);
 
+/// Injects pointer & keyboard input into the GNOME virtual monitor via org.gnome.Mutter.RemoteDesktop.
+void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *session, double abs_x, double abs_y);
+void vmoni_gnome_send_mouse_button(vmoni_gnome_virtual *session, uint32_t linux_button, bool pressed);
+void vmoni_gnome_send_mouse_wheel(vmoni_gnome_virtual *session, double dx, double dy);
+void vmoni_gnome_send_key(vmoni_gnome_virtual *session, uint32_t sdl_scancode, bool pressed);
+
 #ifdef __cplusplus
 }
 #endif

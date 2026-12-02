@@ -1092,6 +1092,10 @@ Result<void> LinuxInputInjector::send_input(const DisplayId &id, const InputEven
                     const double sx = static_cast<double>(session->cursor_norm_x) * width;
                     const double sy = static_cast<double>(session->cursor_norm_y) * height;
                     vmoni_wlr_send_mouse_move(session->wlr_session, sx, sy);
+                } else if (session->gnome_session) {
+                    const double sx = static_cast<double>(session->cursor_norm_x) * width;
+                    const double sy = static_cast<double>(session->cursor_norm_y) * height;
+                    vmoni_gnome_send_mouse_move(session->gnome_session, sx, sy);
                 }
             } else if constexpr (std::is_same_v<T, MouseButtonEvent>) {
                 session->cursor_norm_x = std::clamp(ev.norm_x, 0.0f, 1.0f);
@@ -1102,7 +1106,7 @@ Result<void> LinuxInputInjector::send_input(const DisplayId &id, const InputEven
                 } else {
                     session->mouse_buttons_mask &= static_cast<uint8_t>(~bit);
                 }
-                if (session->wlr_session) {
+                if (session->wlr_session || session->gnome_session) {
                     uint32_t linux_btn = kBtnLeft;
                     if (ev.button == 2) {
                         linux_btn = kBtnMiddle;
@@ -1111,19 +1115,28 @@ Result<void> LinuxInputInjector::send_input(const DisplayId &id, const InputEven
                     }
                     const double sx = static_cast<double>(session->cursor_norm_x) * width;
                     const double sy = static_cast<double>(session->cursor_norm_y) * height;
-                    vmoni_wlr_send_mouse_move(session->wlr_session, sx, sy);
-                    vmoni_wlr_send_mouse_button(session->wlr_session, linux_btn, ev.pressed);
+                    if (session->wlr_session) {
+                        vmoni_wlr_send_mouse_move(session->wlr_session, sx, sy);
+                        vmoni_wlr_send_mouse_button(session->wlr_session, linux_btn, ev.pressed);
+                    } else {
+                        vmoni_gnome_send_mouse_move(session->gnome_session, sx, sy);
+                        vmoni_gnome_send_mouse_button(session->gnome_session, linux_btn, ev.pressed);
+                    }
                 }
             } else if constexpr (std::is_same_v<T, MouseWheelEvent>) {
                 session->wheel_accum_y += ev.dy;
                 if (session->wlr_session) {
                     vmoni_wlr_send_mouse_wheel(session->wlr_session, ev.dx, ev.dy);
+                } else if (session->gnome_session) {
+                    vmoni_gnome_send_mouse_wheel(session->gnome_session, ev.dx, ev.dy);
                 }
             } else if constexpr (std::is_same_v<T, KeyEvent>) {
                 session->last_key_scancode = ev.scancode;
                 session->last_key_pressed = ev.pressed;
                 if (session->wlr_session) {
                     vmoni_wlr_send_key(session->wlr_session, ev.scancode, ev.pressed);
+                } else if (session->gnome_session) {
+                    vmoni_gnome_send_key(session->gnome_session, ev.scancode, ev.pressed);
                 }
             }
         },

@@ -9,6 +9,7 @@
 #if defined(VMONI_HAS_GNOME_PIPEWIRE)
 
 #include <gio/gio.h>
+#include <linux/input-event-codes.h>
 #include <pipewire/pipewire.h>
 #include <pthread.h>
 #include <spa/param/video/format-utils.h>
@@ -20,6 +21,8 @@ struct vmoni_gnome_virtual {
     GMainContext *gctx;
     GMainLoop *gloop;
     guint signal_sub_id;
+    char rd_session_path[256];
+    char rd_session_id[128];
     char session_path[256];
     char stream_path[256];
 
@@ -234,13 +237,44 @@ static void *gnome_thread_main(void *arg) {
         goto cleanup;
     }
 
-    // 1. CreateSession({})
-    GVariantBuilder empty_opts;
-    g_variant_builder_init(&empty_opts, G_VARIANT_TYPE("a{sv}"));
-    GVariant *sess_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast",
-                                                     "/org/gnome/Mutter/ScreenCast", "org.gnome.Mutter.ScreenCast",
-                                                     "CreateSession", g_variant_new("(a{sv})", &empty_opts),
-                                                     G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    // 0. Create RemoteDesktop session so viewer clicks/keys can control Monitor 3 directly
+    GVariant *rd_res = g_dbus_connection_call_sync(
+        s->conn, "org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop", "org.gnome.Mutter.RemoteDesktop",
+        "CreateSession", NULL, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL);
+    if (rd_res) {
+        const gchar *rd_path = NULL;
+        g_variant_get(rd_res, "(&o)", &rd_path);
+        snprintf(s->rd_session_path, sizeof(s->rd_session_path), "%s", rd_path);
+        g_variant_unref(rd_res);
+
+        GVariant *prop_res = g_dbus_connection_call_sync(
+            s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path, "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.gnome.Mutter.RemoteDesktop.Session", "SessionId"), G_VARIANT_TYPE("(v)"),
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+        if (prop_res) {
+            GVariant *inner = NULL;
+            g_variant_get(prop_res, "(v)", &inner);
+            if (inner) {
+                const gchar *sid = g_variant_get_string(inner, NULL);
+                if (sid) {
+                    snprintf(s->rd_session_id, sizeof(s->rd_session_id), "%s", sid);
+                }
+                g_variant_unref(inner);
+            }
+            g_variant_unref(prop_res);
+        }
+    }
+
+    // 1. CreateSession({ "remote-desktop-session-id": rd_session_id })
+    GVariantBuilder sc_opts;
+    g_variant_builder_init(&sc_opts, G_VARIANT_TYPE("a{sv}"));
+    if (s->rd_session_id[0] != '\0') {
+        g_variant_builder_add(&sc_opts, "{sv}", "remote-desktop-session-id", g_variant_new_string(s->rd_session_id));
+    }
+    GVariant *sess_res =
+        g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast",
+                                    "org.gnome.Mutter.ScreenCast", "CreateSession", g_variant_new("(a{sv})", &sc_opts),
+                                    G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
     if (!sess_res) {
         signal_ready(s, false, gerr ? gerr->message : "Mutter ScreenCast CreateSession failed");
         if (gerr)
@@ -278,12 +312,19 @@ static void *gnome_thread_main(void *arg) {
         s->conn, "org.gnome.Mutter.ScreenCast", "org.gnome.Mutter.ScreenCast.Stream", "PipeWireStreamAdded",
         s->stream_path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_pipewire_stream_added, s, NULL);
 
-    // 4. Start()
-    GVariant *start_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", s->session_path,
-                                                      "org.gnome.Mutter.ScreenCast.Session", "Start", NULL, NULL,
-                                                      G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    // 4. Start RemoteDesktop session (if linked) or ScreenCast session
+    GVariant *start_res = NULL;
+    if (s->rd_session_path[0] != '\0' && s->rd_session_id[0] != '\0') {
+        start_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
+                                                "org.gnome.Mutter.RemoteDesktop.Session", "Start", NULL, NULL,
+                                                G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    } else {
+        start_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", s->session_path,
+                                                "org.gnome.Mutter.ScreenCast.Session", "Start", NULL, NULL,
+                                                G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    }
     if (!start_res) {
-        signal_ready(s, false, gerr ? gerr->message : "Mutter ScreenCast Start failed");
+        signal_ready(s, false, gerr ? gerr->message : "Mutter Session Start failed");
         if (gerr)
             g_error_free(gerr);
         goto cleanup;
@@ -308,7 +349,13 @@ cleanup:
             g_dbus_connection_signal_unsubscribe(s->conn, s->signal_sub_id);
             s->signal_sub_id = 0;
         }
-        if (s->session_path[0] != '\0') {
+        if (s->rd_session_path[0] != '\0') {
+            GVariant *rd_stop = g_dbus_connection_call_sync(
+                s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path, "org.gnome.Mutter.RemoteDesktop.Session",
+                "Stop", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+            if (rd_stop)
+                g_variant_unref(rd_stop);
+        } else if (s->session_path[0] != '\0') {
             GVariant *stop_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", s->session_path,
                                                              "org.gnome.Mutter.ScreenCast.Session", "Stop", NULL, NULL,
                                                              G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
@@ -430,6 +477,223 @@ void vmoni_gnome_virtual_destroy(vmoni_gnome_virtual *s) {
     free(s);
 }
 
+static uint32_t gnome_sdl_scancode_to_evdev(uint32_t sc) {
+    switch (sc) {
+    case 4:
+        return KEY_A;
+    case 5:
+        return KEY_B;
+    case 6:
+        return KEY_C;
+    case 7:
+        return KEY_D;
+    case 8:
+        return KEY_E;
+    case 9:
+        return KEY_F;
+    case 10:
+        return KEY_G;
+    case 11:
+        return KEY_H;
+    case 12:
+        return KEY_I;
+    case 13:
+        return KEY_J;
+    case 14:
+        return KEY_K;
+    case 15:
+        return KEY_L;
+    case 16:
+        return KEY_M;
+    case 17:
+        return KEY_N;
+    case 18:
+        return KEY_O;
+    case 19:
+        return KEY_P;
+    case 20:
+        return KEY_Q;
+    case 21:
+        return KEY_R;
+    case 22:
+        return KEY_S;
+    case 23:
+        return KEY_T;
+    case 24:
+        return KEY_U;
+    case 25:
+        return KEY_V;
+    case 26:
+        return KEY_W;
+    case 27:
+        return KEY_X;
+    case 28:
+        return KEY_Y;
+    case 29:
+        return KEY_Z;
+    case 30:
+        return KEY_1;
+    case 31:
+        return KEY_2;
+    case 32:
+        return KEY_3;
+    case 33:
+        return KEY_4;
+    case 34:
+        return KEY_5;
+    case 35:
+        return KEY_6;
+    case 36:
+        return KEY_7;
+    case 37:
+        return KEY_8;
+    case 38:
+        return KEY_9;
+    case 39:
+        return KEY_0;
+    case 40:
+        return KEY_ENTER;
+    case 41:
+        return KEY_ESC;
+    case 42:
+        return KEY_BACKSPACE;
+    case 43:
+        return KEY_TAB;
+    case 44:
+        return KEY_SPACE;
+    case 45:
+        return KEY_MINUS;
+    case 46:
+        return KEY_EQUAL;
+    case 47:
+        return KEY_LEFTBRACE;
+    case 48:
+        return KEY_RIGHTBRACE;
+    case 49:
+        return KEY_BACKSLASH;
+    case 51:
+        return KEY_SEMICOLON;
+    case 52:
+        return KEY_APOSTROPHE;
+    case 53:
+        return KEY_GRAVE;
+    case 54:
+        return KEY_COMMA;
+    case 55:
+        return KEY_DOT;
+    case 56:
+        return KEY_SLASH;
+    case 57:
+        return KEY_CAPSLOCK;
+    case 58:
+        return KEY_F1;
+    case 59:
+        return KEY_F2;
+    case 60:
+        return KEY_F3;
+    case 61:
+        return KEY_F4;
+    case 62:
+        return KEY_F5;
+    case 63:
+        return KEY_F6;
+    case 64:
+        return KEY_F7;
+    case 65:
+        return KEY_F8;
+    case 66:
+        return KEY_F9;
+    case 67:
+        return KEY_F10;
+    case 68:
+        return KEY_F11;
+    case 69:
+        return KEY_F12;
+    case 73:
+        return KEY_INSERT;
+    case 74:
+        return KEY_HOME;
+    case 75:
+        return KEY_PAGEUP;
+    case 76:
+        return KEY_DELETE;
+    case 77:
+        return KEY_END;
+    case 78:
+        return KEY_PAGEDOWN;
+    case 79:
+        return KEY_RIGHT;
+    case 80:
+        return KEY_LEFT;
+    case 81:
+        return KEY_DOWN;
+    case 82:
+        return KEY_UP;
+    case 224:
+        return KEY_LEFTCTRL;
+    case 225:
+        return KEY_LEFTSHIFT;
+    case 226:
+        return KEY_LEFTALT;
+    case 227:
+        return KEY_LEFTMETA;
+    case 228:
+        return KEY_RIGHTCTRL;
+    case 229:
+        return KEY_RIGHTSHIFT;
+    case 230:
+        return KEY_RIGHTALT;
+    case 231:
+        return KEY_RIGHTMETA;
+    default:
+        return 0;
+    }
+}
+
+void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *s, double abs_x, double abs_y) {
+    if (!s || !s->conn || s->rd_session_path[0] == '\0' || s->stream_path[0] == '\0') {
+        return;
+    }
+    g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
+                           "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerMotionAbsolute",
+                           g_variant_new("(sdd)", s->stream_path, abs_x, abs_y), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+                           NULL, NULL);
+}
+
+void vmoni_gnome_send_mouse_button(vmoni_gnome_virtual *s, uint32_t linux_button, bool pressed) {
+    if (!s || !s->conn || s->rd_session_path[0] == '\0') {
+        return;
+    }
+    g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
+                           "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerButton",
+                           g_variant_new("(ib)", (gint32)linux_button, pressed ? TRUE : FALSE), NULL,
+                           G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+}
+
+void vmoni_gnome_send_mouse_wheel(vmoni_gnome_virtual *s, double dx, double dy) {
+    if (!s || !s->conn || s->rd_session_path[0] == '\0') {
+        return;
+    }
+    g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
+                           "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerAxis",
+                           g_variant_new("(ddu)", dx * 15.0, -dy * 15.0, (guint32)0), NULL, G_DBUS_CALL_FLAGS_NONE, -1,
+                           NULL, NULL, NULL);
+}
+
+void vmoni_gnome_send_key(vmoni_gnome_virtual *s, uint32_t sdl_scancode, bool pressed) {
+    if (!s || !s->conn || s->rd_session_path[0] == '\0') {
+        return;
+    }
+    const uint32_t evdev = gnome_sdl_scancode_to_evdev(sdl_scancode);
+    if (evdev == 0) {
+        return;
+    }
+    g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
+                           "org.gnome.Mutter.RemoteDesktop.Session", "NotifyKeyboardKeycode",
+                           g_variant_new("(ub)", (guint32)evdev, pressed ? TRUE : FALSE), NULL, G_DBUS_CALL_FLAGS_NONE,
+                           -1, NULL, NULL, NULL);
+}
+
 #else
 
 bool vmoni_gnome_virtual_available(void) { return false; }
@@ -450,5 +714,25 @@ vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height,
 }
 
 void vmoni_gnome_virtual_destroy(vmoni_gnome_virtual *session) { (void)session; }
+void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *s, double x, double y) {
+    (void)s;
+    (void)x;
+    (void)y;
+}
+void vmoni_gnome_send_mouse_button(vmoni_gnome_virtual *s, uint32_t b, bool p) {
+    (void)s;
+    (void)b;
+    (void)p;
+}
+void vmoni_gnome_send_mouse_wheel(vmoni_gnome_virtual *s, double dx, double dy) {
+    (void)s;
+    (void)dx;
+    (void)dy;
+}
+void vmoni_gnome_send_key(vmoni_gnome_virtual *s, uint32_t sc, bool p) {
+    (void)s;
+    (void)sc;
+    (void)p;
+}
 
 #endif
