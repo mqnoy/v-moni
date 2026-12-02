@@ -1092,7 +1092,9 @@ Result<void> LinuxInputInjector::send_input(const DisplayId &id, const InputEven
                     const double sx = static_cast<double>(session->cursor_norm_x) * width;
                     const double sy = static_cast<double>(session->cursor_norm_y) * height;
                     vmoni_wlr_send_mouse_move(session->wlr_session, sx, sy);
-                } else if (session->gnome_session) {
+                } else if (session->gnome_session && (ev.relative_mode || session->mouse_buttons_mask != 0)) {
+                    // On GNOME Extended Monitor, only inject motion when dragging or in Pointer Lock
+                    // so hovering over the Viewer window doesn't steal the physical system cursor.
                     const double sx = static_cast<double>(session->cursor_norm_x) * width;
                     const double sy = static_cast<double>(session->cursor_norm_y) * height;
                     vmoni_gnome_send_mouse_move(session->gnome_session, sx, sy);

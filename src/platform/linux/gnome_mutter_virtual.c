@@ -66,6 +66,18 @@ static void signal_ready(struct vmoni_gnome_virtual *s, bool ok, const char *err
     pthread_mutex_unlock(&s->mu);
 }
 
+static void on_pw_state_changed(void *userdata, enum pw_stream_state old_state, enum pw_stream_state state,
+                                const char *error) {
+    (void)userdata;
+    (void)old_state;
+    if (error) {
+        fprintf(stderr, "[vmoni-gnome] PipeWire stream state -> %s (error: %s)\n", pw_stream_state_as_string(state),
+                error);
+    } else {
+        fprintf(stderr, "[vmoni-gnome] PipeWire stream state -> %s\n", pw_stream_state_as_string(state));
+    }
+}
+
 static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
     struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)userdata;
     if (!param || id != SPA_PARAM_Format) {
@@ -76,15 +88,22 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
     }
     s->format_ready = true;
 
-    // Negotiate PipeWire buffers so the stream transitions from PAUSED -> STREAMING,
-    // which triggers GNOME Mutter to expose the MetaVirtualMonitor in Display Settings.
+    const uint32_t w = s->video_info.size.width > 0 ? s->video_info.size.width : s->req_width;
+    const uint32_t h = s->video_info.size.height > 0 ? s->video_info.size.height : s->req_height;
+    const int32_t stride = (int32_t)(w * 4u);
+    const int32_t size = (int32_t)((size_t)stride * (size_t)h);
+
+    fprintf(stderr, "[vmoni-gnome] PipeWire format negotiated: %ux%u fmt=%u fps=%u/%u\n", w, h,
+            (unsigned)s->video_info.format, s->video_info.framerate.num, s->video_info.framerate.denom);
+
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const struct spa_pod *params[1];
-    params[0] =
-        spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
-                                   SPA_POD_CHOICE_RANGE_Int(8, 2, 16), SPA_PARAM_BUFFERS_dataType,
-                                   SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)));
+    params[0] = spa_pod_builder_add_object(
+        &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
+        SPA_POD_CHOICE_RANGE_Int(8, 2, 16), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1), SPA_PARAM_BUFFERS_size,
+        SPA_POD_Int(size), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)));
     pw_stream_update_params(s->pw_stream, params, 1);
 }
 
@@ -150,6 +169,7 @@ static void on_pw_process(void *userdata) {
 
 static const struct pw_stream_events kPwStreamEvents = {
     .version = PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_pw_state_changed,
     .param_changed = on_pw_param_changed,
     .process = on_pw_process,
 };
@@ -249,9 +269,15 @@ static void *gnome_thread_main(void *arg) {
     }
 
     // 0. Create RemoteDesktop session so viewer clicks/keys can control Monitor 3 directly
+    GError *rd_err = NULL;
     GVariant *rd_res = g_dbus_connection_call_sync(
         s->conn, "org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop", "org.gnome.Mutter.RemoteDesktop",
-        "CreateSession", NULL, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL);
+        "CreateSession", NULL, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &rd_err);
+    if (!rd_res && rd_err) {
+        fprintf(stderr, "[vmoni-gnome] RemoteDesktop unavailable (preview-only mode): %s\n", rd_err->message);
+        g_error_free(rd_err);
+        rd_err = NULL;
+    }
     if (rd_res) {
         const gchar *rd_path = NULL;
         g_variant_get(rd_res, "(&o)", &rd_path);
