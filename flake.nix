@@ -123,14 +123,16 @@
 
           config = lib.mkIf cfg.enable {
             boot.kernelModules = [ "vkms" ];
-            systemd.services.vmoni-vkms-setup = {
-              description = "Grant v-moni group access to VKMS ConfigFS";
+            systemd.services.vmoni-vkmsd = {
+              description = "v-moni VKMS ConfigFS privileged helper daemon";
               wantedBy = [ "multi-user.target" ];
               after = [ "sys-kernel-config.mount" ];
               serviceConfig = {
-                Type = "oneshot";
-                RemainAfterExit = true;
-                ExecStart = "${pkgs.bash}/bin/bash -c 'mkdir -p /sys/kernel/config/vkms && chgrp ${cfg.group} /sys/kernel/config/vkms && chmod 2775 /sys/kernel/config/vkms'";
+                Type = "simple";
+                Restart = "always";
+                ExecStart = "${
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.default
+                }/bin/vmoni-vkmsd --group ${cfg.group}";
               };
             };
           };

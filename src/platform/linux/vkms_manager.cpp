@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -14,6 +16,47 @@ namespace vmoni::linux_backend::vkms {
 namespace {
 
 constexpr const char *kVkmsConfigFsRoot = "/sys/kernel/config/vkms";
+constexpr const char *kVkmsDaemonSocket = "/run/vmoni-vkmsd.sock";
+
+Result<std::string> send_daemon_command(const std::string &cmd) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return Result<std::string>::err("socket() failed");
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, kVkmsDaemonSocket, sizeof(addr.sun_path) - 1);
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        const int e = errno;
+        ::close(fd);
+        return Result<std::string>::err(std::string("connect failed: ") + std::strerror(e));
+    }
+    const std::string line = cmd + "\n";
+    if (::write(fd, line.data(), line.size()) < 0) {
+        ::close(fd);
+        return Result<std::string>::err("write to vmoni-vkmsd failed");
+    }
+    char buf[512] = {};
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) {
+        return Result<std::string>::err("empty response from vmoni-vkmsd");
+    }
+    std::string resp(buf, static_cast<size_t>(n));
+    while (!resp.empty() && (resp.back() == '\n' || resp.back() == '\r')) {
+        resp.pop_back();
+    }
+    if (resp.rfind("OK", 0) == 0) {
+        if (resp.size() > 3 && resp[2] == ' ') {
+            return Result<std::string>::ok(resp.substr(3));
+        }
+        return Result<std::string>::ok("");
+    }
+    if (resp.rfind("ERR ", 0) == 0) {
+        return Result<std::string>::err(resp.substr(4));
+    }
+    return Result<std::string>::err(resp);
+}
 
 bool write_text_file(const std::filesystem::path &path, const std::string &content, std::string &err) {
     std::ofstream f(path);
@@ -191,21 +234,27 @@ PreflightCheck run_vkms_preflight() {
     chk.name = "OS Extended Monitor (VKMS ConfigFS)";
     chk.required = false;
 
+    if (auto ping = send_daemon_command("PING"); ping.is_ok()) {
+        chk.passed = true;
+        chk.message = "vmoni-vkmsd active at /run/vmoni-vkmsd.sock (zero-sudo & NoNewPrivs-safe 3rd monitor ready)";
+        return chk;
+    }
+
     std::error_code ec;
     const bool exists = std::filesystem::exists(kVkmsConfigFsRoot, ec);
-    if (exists && ::access(kVkmsConfigFsRoot, W_OK | X_OK) == 0) {
+    if (exists && ::geteuid() == 0) {
         chk.passed = true;
-        chk.message = "VKMS ConfigFS ready at /sys/kernel/config/vkms (zero-sudo 3rd monitor enabled)";
+        chk.message = "VKMS ConfigFS ready at /sys/kernel/config/vkms (running as root)";
     } else if (exists) {
-        chk.passed = has_pkexec();
-        chk.message = "VKMS loaded at /sys/kernel/config/vkms (requires root/video-group permission)";
-        chk.action_hint = "NixOS: enable `services.v-moni.enable = true;` from flake nixosModules.default, "
-                          "or allow video-group write access to /sys/kernel/config/vkms.";
+        chk.passed = false;
+        chk.message = "VKMS loaded, but vmoni-vkmsd daemon is not running (needed under NoNewPrivs/non-root).";
+        chk.action_hint =
+            "Start daemon once: `sudo vmoni-vkmsd` (or enable `services.v-moni.enable = true;` on NixOS).";
     } else {
         chk.passed = false;
         chk.message = "VKMS kernel module not loaded (required only for OS Extended 3rd Monitor mode).";
-        chk.action_hint = "NixOS: add `services.v-moni.enable = true;` (via v-moni flake nixosModules.default) or "
-                          "`boot.kernelModules = [ \"vkms\" ];`. Other Linux: `sudo modprobe vkms`.";
+        chk.action_hint = "NixOS: enable `services.v-moni.enable = true;` (via v-moni flake nixosModules.default) "
+                          "or run `sudo modprobe vkms && sudo vmoni-vkmsd`.";
     }
     return chk;
 }
@@ -213,8 +262,12 @@ PreflightCheck run_vkms_preflight() {
 Result<std::string> create_vkms_device(const std::string &device_name) {
     const std::string safe_name = sanitize_vkms_name(device_name);
 
-    // Kernel ConfigFS creates default subdirs (planes/, crtcs/, encoders/, connectors/)
-    // owned by root:root (0755), so direct writes only work when effective UID is root.
+    // 1. Preferred: local root daemon over Unix socket (works even with NoNewPrivs=1, zero password!)
+    if (::access(kVkmsDaemonSocket, R_OK | W_OK) == 0) {
+        return send_daemon_command("CREATE " + safe_name);
+    }
+
+    // 2. Direct ConfigFS writes if already running as root
     if (::geteuid() == 0) {
         std::error_code ec;
         if (std::filesystem::exists(kVkmsConfigFsRoot, ec)) {
@@ -222,9 +275,11 @@ Result<std::string> create_vkms_device(const std::string &device_name) {
         }
     }
 
+    // 3. Fallback to pkexec/sudo
     if (!has_pkexec() && !has_sudo()) {
         return Result<std::string>::err(
-            "Creating VKMS ConfigFS sub-objects requires root privileges (pkexec/sudo not found).");
+            "Start `sudo vmoni-vkmsd` (or enable `services.v-moni.enable = true;` on NixOS) "
+            "to create OS Extended 3rd Monitors.");
     }
 
     std::ostringstream sh;
@@ -241,14 +296,21 @@ Result<std::string> create_vkms_device(const std::string &device_name) {
        << "echo 1 > \"$D/enabled\"";
 
     if (run_shell_privileged(sh.str()) != 0) {
-        return Result<std::string>::err("Privileged VKMS creation failed. Run `nix run` from a normal system terminal "
-                                        "(not a no_new_privs/sandboxed terminal) so pkexec/sudo can elevate.");
+        return Result<std::string>::err(
+            "Privileged VKMS creation failed (NoNewPrivs blocks pkexec/sudo). "
+            "Run `sudo vmoni-vkmsd` in a system terminal or enable `services.v-moni.enable = true;` on NixOS.");
     }
     return Result<std::string>::ok(std::string(kVkmsConfigFsRoot) + "/" + safe_name);
 }
 
 Result<void> destroy_vkms_device(const std::string &device_name) {
     const std::string safe_name = sanitize_vkms_name(device_name);
+
+    if (::access(kVkmsDaemonSocket, R_OK | W_OK) == 0) {
+        auto r = send_daemon_command("DESTROY " + safe_name);
+        return r.is_ok() ? Result<void>::ok() : Result<void>::err(r.error());
+    }
+
     std::error_code ec;
     const std::filesystem::path dev = std::filesystem::path(kVkmsConfigFsRoot) / safe_name;
     if (!std::filesystem::exists(dev, ec)) {

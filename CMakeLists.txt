@@ -37,6 +37,10 @@ if(UNIX AND NOT APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/*.c"
     )
+    list(FILTER VMONI_PLATFORM_SOURCES EXCLUDE REGEX "vkms_daemon\\.cpp$")
+
+    add_executable(vmoni-vkmsd "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/vkms_daemon.cpp")
+    install(TARGETS vmoni-vkmsd RUNTIME DESTINATION bin)
 elseif(WIN32)
     file(GLOB_RECURSE VMONI_PLATFORM_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/*.cpp"
