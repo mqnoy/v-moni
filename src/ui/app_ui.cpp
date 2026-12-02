@@ -140,9 +140,17 @@ void AppUI::set_status(std::string message, bool is_error) {
 void AppUI::run_preflight() {
     if (!backend_.display) {
         preflight_checks_.clear();
+        gpus_.clear();
         return;
     }
     preflight_checks_ = backend_.display->run_preflight();
+    gpus_ = backend_.display->list_gpus();
+    if (new_gpu_idx_ > static_cast<int>(gpus_.size())) {
+        new_gpu_idx_ = 0;
+    }
+    if (launch_gpu_idx_ > static_cast<int>(gpus_.size())) {
+        launch_gpu_idx_ = 0;
+    }
 }
 
 void AppUI::refresh_displays() {
@@ -206,6 +214,9 @@ void AppUI::create_virtual_display() {
     cfg.resolution.refresh_hz = static_cast<uint32_t>(refresh_hz);
     cfg.resolution.scale = std::clamp(new_scale_, 0.5f, 4.0f);
     cfg.temporary_primary = new_temp_primary_;
+    if (new_gpu_idx_ > 0 && new_gpu_idx_ <= static_cast<int>(gpus_.size())) {
+        cfg.preferred_gpu_id = gpus_[static_cast<size_t>(new_gpu_idx_ - 1)].id;
+    }
 
     auto res = backend_.display->create_display(cfg);
     if (!res.is_ok()) {
@@ -397,6 +408,9 @@ void AppUI::launch_application() {
     req.working_dir = std::string(app_workdir_buf_.data());
     req.target_display = displays_[static_cast<size_t>(idx)].config.id;
     req.set_temporary_primary = launch_temp_primary_;
+    if (launch_gpu_idx_ > 0 && launch_gpu_idx_ <= static_cast<int>(gpus_.size())) {
+        req.preferred_gpu_id = gpus_[static_cast<size_t>(launch_gpu_idx_ - 1)].id;
+    }
 
     auto res = backend_.launcher->launch(req);
     if (!res.is_ok()) {
@@ -667,6 +681,27 @@ void AppUI::render_imgui_display_creator_section() {
         ImGui::SameLine();
         ImGui::Checkbox("Temporary Primary", &new_temp_primary_);
 
+        if (gpus_.size() > 1) {
+            const char *gpu_preview = (new_gpu_idx_ > 0 && new_gpu_idx_ <= static_cast<int>(gpus_.size()))
+                                          ? gpus_[static_cast<size_t>(new_gpu_idx_ - 1)].name.c_str()
+                                          : "Auto (Recommended - Mesa/GLAMOR)";
+            if (ImGui::BeginCombo("Compositor GPU", gpu_preview)) {
+                if (ImGui::Selectable("Auto (Recommended - Mesa/GLAMOR)", new_gpu_idx_ == 0)) {
+                    new_gpu_idx_ = 0;
+                }
+                for (int i = 0; i < static_cast<int>(gpus_.size()); ++i) {
+                    const bool sel = (new_gpu_idx_ == i + 1);
+                    if (ImGui::Selectable(gpus_[static_cast<size_t>(i)].name.c_str(), sel)) {
+                        new_gpu_idx_ = i + 1;
+                    }
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+
         if (ImGui::Button("Create Virtual Display##create_display_btn")) {
             create_virtual_display();
         }
@@ -785,6 +820,31 @@ void AppUI::render_imgui_app_launcher_section() {
             }
         } else {
             ImGui::TextDisabled("Target Display: (create a virtual display first)");
+        }
+
+        if (!gpus_.empty()) {
+            std::string app_gpu_preview = "Auto (System Default)";
+            if (launch_gpu_idx_ > 0 && launch_gpu_idx_ <= static_cast<int>(gpus_.size())) {
+                const auto &g = gpus_[static_cast<size_t>(launch_gpu_idx_ - 1)];
+                app_gpu_preview = g.name + (g.is_discrete ? " [PRIME Offload]" : "");
+            }
+            if (ImGui::BeginCombo("App / Game GPU", app_gpu_preview.c_str())) {
+                if (ImGui::Selectable("Auto (System Default)", launch_gpu_idx_ == 0)) {
+                    launch_gpu_idx_ = 0;
+                }
+                for (int i = 0; i < static_cast<int>(gpus_.size()); ++i) {
+                    const auto &g = gpus_[static_cast<size_t>(i)];
+                    const std::string label = g.name + (g.is_discrete ? " [PRIME Offload]" : "");
+                    const bool sel = (launch_gpu_idx_ == i + 1);
+                    if (ImGui::Selectable(label.c_str(), sel)) {
+                        launch_gpu_idx_ = i + 1;
+                    }
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
         }
 
         ImGui::Checkbox("Set Virtual Display as Temporary Primary", &launch_temp_primary_);

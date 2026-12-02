@@ -99,6 +99,7 @@ class AppUI {
     bool imgui_initialized_ = false;
 
     std::vector<PreflightCheck> preflight_checks_;
+    std::vector<GpuDeviceInfo> gpus_;
     std::vector<DisplayInfo> displays_;
     std::vector<LaunchedProcess> launched_processes_;
     std::unordered_map<DisplayId, std::unique_ptr<ViewerWindow>> viewers_;
@@ -112,6 +113,7 @@ class AppUI {
     int new_custom_refresh_hz_ = 90;
     float new_scale_ = 1.0f;
     bool new_temp_primary_ = false;
+    int new_gpu_idx_ = 0; // 0 = Auto, 1..N = gpus_[idx - 1]
     uint32_t display_counter_ = 1;
 
     // App launcher state
@@ -119,6 +121,7 @@ class AppUI {
     std::array<char, 512> app_args_buf_{};
     std::array<char, 512> app_workdir_buf_{};
     int selected_display_idx_ = 0;
+    int launch_gpu_idx_ = 0; // 0 = Auto, 1..N = gpus_[idx - 1]
     bool launch_temp_primary_ = false;
 
     // Status bar

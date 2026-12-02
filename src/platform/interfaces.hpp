@@ -22,11 +22,21 @@ struct Resolution {
     bool operator==(const Resolution &) const = default;
 };
 
+struct GpuDeviceInfo {
+    std::string id;        // e.g. "/dev/dri/renderD128", DXGI LUID, or Metal registry ID
+    std::string name;      // Human-readable label
+    std::string driver;    // e.g. "i915", "nvidia", "amdgpu"
+    std::string vendor_id; // e.g. "0x8086", "0x10de", "0x1002"
+    std::string device_id; // e.g. "0x3e9b", "0x1f91"
+    bool is_discrete = false;
+};
+
 struct DisplayConfig {
     DisplayId id;
     std::string name;
     Resolution resolution;
     bool temporary_primary = false;
+    std::string preferred_gpu_id; // Empty = Auto
 };
 
 enum class DisplayState { Stopped, Starting, Running, Error };
@@ -95,6 +105,7 @@ struct LaunchRequest {
     std::string working_dir;
     DisplayId target_display;
     bool set_temporary_primary = false;
+    std::string preferred_gpu_id; // Empty = Auto
 };
 
 struct LaunchedProcess {
@@ -110,6 +121,7 @@ class IVirtualDisplay {
 
     [[nodiscard]] virtual std::string backend_name() const = 0;
     [[nodiscard]] virtual std::vector<PreflightCheck> run_preflight() = 0;
+    [[nodiscard]] virtual std::vector<GpuDeviceInfo> list_gpus() const { return {}; }
     virtual Result<DisplayInfo> create_display(const DisplayConfig &config) = 0;
     virtual Result<DisplayInfo> update_resolution(const DisplayId &id, const Resolution &res) = 0;
     virtual Result<void> destroy_display(const DisplayId &id) = 0;

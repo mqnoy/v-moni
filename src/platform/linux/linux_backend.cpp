@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -97,6 +98,83 @@ std::optional<std::string> find_executable_in_path(const std::string &name) {
         }
     }
     return std::nullopt;
+}
+
+std::string read_sysfs_trimmed(const std::filesystem::path &path) {
+    std::ifstream f(path);
+    std::string line;
+    if (!std::getline(f, line)) {
+        return {};
+    }
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
+    }
+    return line;
+}
+
+std::string strip_hex_prefix(const std::string &hex) {
+    if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) {
+        return hex.substr(2);
+    }
+    return hex;
+}
+
+std::vector<GpuDeviceInfo> enumerate_linux_gpus() {
+    std::vector<GpuDeviceInfo> gpus;
+    const std::filesystem::path dri_dir("/dev/dri");
+    std::error_code ec;
+    if (!std::filesystem::exists(dri_dir, ec) || !std::filesystem::is_directory(dri_dir, ec)) {
+        return gpus;
+    }
+
+    std::vector<std::string> node_names;
+    for (const auto &entry : std::filesystem::directory_iterator(dri_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        const std::string fname = entry.path().filename().string();
+        if (fname.rfind("renderD", 0) == 0 && ::access(entry.path().c_str(), R_OK | W_OK) == 0) {
+            node_names.push_back(fname);
+        }
+    }
+    std::sort(node_names.begin(), node_names.end());
+
+    for (const auto &fname : node_names) {
+        GpuDeviceInfo info;
+        info.id = "/dev/dri/" + fname;
+        const std::filesystem::path sys_dev = std::filesystem::path("/sys/class/drm") / fname / "device";
+        info.vendor_id = read_sysfs_trimmed(sys_dev / "vendor");
+        info.device_id = read_sysfs_trimmed(sys_dev / "device");
+
+        std::error_code drv_ec;
+        auto drv_link = std::filesystem::read_symlink(sys_dev / "driver", drv_ec);
+        if (!drv_ec) {
+            info.driver = drv_link.filename().string();
+        }
+
+        std::string vendor_label = "GPU";
+        if (info.vendor_id == "0x8086") {
+            vendor_label = "Intel";
+            info.is_discrete = false;
+        } else if (info.vendor_id == "0x10de") {
+            vendor_label = "NVIDIA";
+            info.is_discrete = true;
+        } else if (info.vendor_id == "0x1002") {
+            vendor_label = "AMD";
+            info.is_discrete = true;
+        }
+
+        info.name = vendor_label;
+        if (!info.driver.empty()) {
+            info.name += " (" + info.driver + ")";
+        }
+        if (!info.device_id.empty()) {
+            info.name += " [" + info.vendor_id + ":" + strip_hex_prefix(info.device_id) + "]";
+        }
+        info.name += " - " + info.id;
+        gpus.push_back(std::move(info));
+    }
+    return gpus;
 }
 
 std::vector<std::string> find_drm_render_nodes(std::string &driver_info) {
@@ -332,6 +410,8 @@ std::string LinuxVirtualDisplay::backend_name() const {
 #endif
 }
 
+std::vector<GpuDeviceInfo> LinuxVirtualDisplay::list_gpus() const { return enumerate_linux_gpus(); }
+
 std::vector<PreflightCheck> LinuxVirtualDisplay::run_preflight() {
     std::vector<PreflightCheck> checks;
 
@@ -509,9 +589,10 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
         char actual_xwayland[64] = {};
         char err_buf[256] = {};
         session->wlr_session = vmoni_wlr_create(
-            desired_socket.c_str(), config.resolution.width, config.resolution.height, config.resolution.refresh_hz,
-            config.resolution.scale, on_wlr_frame, session.get(), actual_socket, sizeof(actual_socket), actual_xwayland,
-            sizeof(actual_xwayland), err_buf, sizeof(err_buf));
+            desired_socket.c_str(), config.preferred_gpu_id.empty() ? nullptr : config.preferred_gpu_id.c_str(),
+            config.resolution.width, config.resolution.height, config.resolution.refresh_hz, config.resolution.scale,
+            on_wlr_frame, session.get(), actual_socket, sizeof(actual_socket), actual_xwayland, sizeof(actual_xwayland),
+            err_buf, sizeof(err_buf));
         if (session->wlr_session) {
             session->wayland_socket = actual_socket;
             session->wayland_socket_path = (std::filesystem::path(xdg_runtime) / actual_socket).string();
@@ -946,6 +1027,25 @@ Result<LaunchedProcess> LinuxAppLauncher::launch(const LaunchRequest &request) {
     }
     argv.push_back(nullptr);
 
+    // Resolve preferred GPU info before fork() so child only touches precomputed strings.
+    std::optional<GpuDeviceInfo> chosen_gpu;
+    std::string mesa_vk_select;
+    std::string dri_prime_idx;
+    if (!request.preferred_gpu_id.empty()) {
+        const auto all_gpus = enumerate_linux_gpus();
+        for (size_t i = 0; i < all_gpus.size(); ++i) {
+            if (all_gpus[i].id == request.preferred_gpu_id) {
+                chosen_gpu = all_gpus[i];
+                dri_prime_idx = std::to_string(i);
+                if (!all_gpus[i].vendor_id.empty() && !all_gpus[i].device_id.empty()) {
+                    mesa_vk_select =
+                        strip_hex_prefix(all_gpus[i].vendor_id) + ":" + strip_hex_prefix(all_gpus[i].device_id) + "!";
+                }
+                break;
+            }
+        }
+    }
+
     pid_t pid = ::fork();
     if (pid < 0) {
         const int saved_errno = errno;
@@ -972,6 +1072,28 @@ Result<LaunchedProcess> LinuxAppLauncher::launch(const LaunchRequest &request) {
         } else if (!target_wayland_socket.empty()) {
             // Prevent apps from escaping to the host X11 display when no XWayland is attached
             ::unsetenv("DISPLAY");
+        }
+
+        if (chosen_gpu.has_value()) {
+            if (chosen_gpu->vendor_id == "0x10de" || chosen_gpu->driver == "nvidia") {
+                ::setenv("__NV_PRIME_RENDER_OFFLOAD", "1", 1);
+                ::setenv("__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "NVIDIA-G0", 1);
+                ::setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 1);
+                ::setenv("__VK_LAYER_NV_optimus", "NVIDIA_only", 1);
+                ::unsetenv("DRI_PRIME");
+                ::unsetenv("MESA_VK_DEVICE_SELECT");
+            } else {
+                ::unsetenv("__NV_PRIME_RENDER_OFFLOAD");
+                ::unsetenv("__NV_PRIME_RENDER_OFFLOAD_PROVIDER");
+                ::unsetenv("__GLX_VENDOR_LIBRARY_NAME");
+                ::unsetenv("__VK_LAYER_NV_optimus");
+                if (!dri_prime_idx.empty()) {
+                    ::setenv("DRI_PRIME", dri_prime_idx.c_str(), 1);
+                }
+                if (!mesa_vk_select.empty()) {
+                    ::setenv("MESA_VK_DEVICE_SELECT", mesa_vk_select.c_str(), 1);
+                }
+            }
         }
 
         if (!request.working_dir.empty()) {

@@ -18,6 +18,7 @@ class LinuxVirtualDisplay final : public IVirtualDisplay {
 
     [[nodiscard]] std::string backend_name() const override;
     [[nodiscard]] std::vector<PreflightCheck> run_preflight() override;
+    [[nodiscard]] std::vector<GpuDeviceInfo> list_gpus() const override;
     Result<DisplayInfo> create_display(const DisplayConfig &config) override;
     Result<DisplayInfo> update_resolution(const DisplayId &id, const Resolution &res) override;
     Result<void> destroy_display(const DisplayId &id) override;

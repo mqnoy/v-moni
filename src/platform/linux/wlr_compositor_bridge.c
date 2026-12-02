@@ -136,6 +136,7 @@ struct vmoni_wlr_session {
     void *user_data;
 
     char socket_name[128];
+    char preferred_drm_device[128];
     char xwayland_display[64];
     char init_error[256];
     bool init_done;
@@ -823,7 +824,11 @@ static void signal_init_result(struct vmoni_wlr_session *s, bool ok, const char 
     pthread_mutex_unlock(&s->init_mu);
 }
 
-static void ensure_render_drm_device_env(void) {
+static void ensure_render_drm_device_env(const char *preferred_drm_device) {
+    if (preferred_drm_device && preferred_drm_device[0] != '\0') {
+        setenv("WLR_RENDER_DRM_DEVICE", preferred_drm_device, 1);
+        return;
+    }
     if (getenv("WLR_RENDER_DRM_DEVICE") != NULL) {
         return;
     }
@@ -867,7 +872,7 @@ static void *compositor_thread_main(void *arg) {
     atomic_init(&s->mapped_view_count, 0);
 
     wlr_log_init(WLR_ERROR, NULL);
-    ensure_render_drm_device_env();
+    ensure_render_drm_device_env(s->preferred_drm_device);
 
     s->display = wl_display_create();
     if (!s->display) {
@@ -1048,10 +1053,11 @@ cleanup:
     return NULL;
 }
 
-vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t width, uint32_t height,
-                                    uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame, void *user_data,
-                                    char *out_socket_name, size_t out_socket_len, char *out_xwayland_display,
-                                    size_t out_xwayland_len, char *err_buf, size_t err_buf_len) {
+vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, const char *preferred_drm_device, uint32_t width,
+                                    uint32_t height, uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame,
+                                    void *user_data, char *out_socket_name, size_t out_socket_len,
+                                    char *out_xwayland_display, size_t out_xwayland_len, char *err_buf,
+                                    size_t err_buf_len) {
     struct vmoni_wlr_session *s = calloc(1, sizeof(*s));
     if (!s) {
         if (err_buf && err_buf_len > 0) {
@@ -1071,6 +1077,9 @@ vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t 
 
     if (preferred_socket_name && *preferred_socket_name) {
         snprintf(s->socket_name, sizeof(s->socket_name), "%s", preferred_socket_name);
+    }
+    if (preferred_drm_device && *preferred_drm_device) {
+        snprintf(s->preferred_drm_device, sizeof(s->preferred_drm_device), "%s", preferred_drm_device);
     }
 
     if (pipe(s->cmd_pipe) != 0) {
@@ -1221,11 +1230,13 @@ uint32_t vmoni_wlr_client_count(const vmoni_wlr_session *s) {
 
 #else
 
-vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t width, uint32_t height,
-                                    uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame, void *user_data,
-                                    char *out_socket_name, size_t out_socket_len, char *out_xwayland_display,
-                                    size_t out_xwayland_len, char *err_buf, size_t err_buf_len) {
+vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, const char *preferred_drm_device, uint32_t width,
+                                    uint32_t height, uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame,
+                                    void *user_data, char *out_socket_name, size_t out_socket_len,
+                                    char *out_xwayland_display, size_t out_xwayland_len, char *err_buf,
+                                    size_t err_buf_len) {
     (void)preferred_socket_name;
+    (void)preferred_drm_device;
     (void)width;
     (void)height;
     (void)refresh_hz;

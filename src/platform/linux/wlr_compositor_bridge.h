@@ -13,10 +13,11 @@ typedef struct vmoni_wlr_session vmoni_wlr_session;
 typedef void (*vmoni_wlr_frame_cb)(void *user_data, const uint8_t *rgba_data, uint32_t width, uint32_t height,
                                    uint32_t stride, bool has_client_windows);
 
-vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t width, uint32_t height,
-                                    uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame, void *user_data,
-                                    char *out_socket_name, size_t out_socket_len, char *out_xwayland_display,
-                                    size_t out_xwayland_len, char *err_buf, size_t err_buf_len);
+vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, const char *preferred_drm_device, uint32_t width,
+                                    uint32_t height, uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame,
+                                    void *user_data, char *out_socket_name, size_t out_socket_len,
+                                    char *out_xwayland_display, size_t out_xwayland_len, char *err_buf,
+                                    size_t err_buf_len);
 
 void vmoni_wlr_destroy(vmoni_wlr_session *session);
 

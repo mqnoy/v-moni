@@ -11,3 +11,4 @@ result
 result-*
 vcpkg_installed/
 compile_commands.json
+imgui.ini
