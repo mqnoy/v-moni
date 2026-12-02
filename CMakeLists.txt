@@ -5,6 +5,8 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -33,6 +35,7 @@ endif()
 if(UNIX AND NOT APPLE)
     file(GLOB_RECURSE VMONI_PLATFORM_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/*.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/*.c"
     )
 elseif(WIN32)
     file(GLOB_RECURSE VMONI_PLATFORM_SOURCES CONFIGURE_DEPENDS
@@ -55,16 +58,41 @@ if(VMONI_PLATFORM_SOURCES)
         if(PkgConfig_FOUND)
             pkg_check_modules(WAYLAND_SERVER QUIET wayland-server)
             pkg_search_module(WLROOTS QUIET wlroots-0.20 wlroots-0.19 wlroots-0.18 wlroots)
+            pkg_check_modules(XKBCOMMON QUIET xkbcommon)
+            pkg_check_modules(PIXMAN QUIET pixman-1)
             pkg_check_modules(LIBDRM QUIET libdrm)
+            pkg_check_modules(WAYLAND_PROTOCOLS QUIET wayland-protocols)
+            find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
+
             if(WAYLAND_SERVER_FOUND)
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_WAYLAND=1)
                 target_include_directories(vmoni_platform PRIVATE ${WAYLAND_SERVER_INCLUDE_DIRS})
                 target_link_libraries(vmoni_platform PRIVATE ${WAYLAND_SERVER_LIBRARIES})
             endif()
-            if(WLROOTS_FOUND)
+            if(WLROOTS_FOUND AND WAYLAND_PROTOCOLS_FOUND AND WAYLAND_SCANNER_EXECUTABLE)
+                pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
+                set(XDG_SHELL_XML "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
+                set(XDG_SHELL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/xdg-shell-protocol.h")
+                file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+                add_custom_command(
+                    OUTPUT "${XDG_SHELL_HEADER}"
+                    COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" server-header "${XDG_SHELL_XML}" "${XDG_SHELL_HEADER}"
+                    DEPENDS "${XDG_SHELL_XML}"
+                    COMMENT "Generating xdg-shell-protocol.h"
+                )
+                target_sources(vmoni_platform PRIVATE "${XDG_SHELL_HEADER}")
+                target_include_directories(vmoni_platform PRIVATE
+                    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+                    ${WLROOTS_INCLUDE_DIRS}
+                    ${XKBCOMMON_INCLUDE_DIRS}
+                    ${PIXMAN_INCLUDE_DIRS}
+                )
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_WLROOTS=1 WLR_USE_UNSTABLE=1)
-                target_include_directories(vmoni_platform PRIVATE ${WLROOTS_INCLUDE_DIRS})
-                target_link_libraries(vmoni_platform PRIVATE ${WLROOTS_LIBRARIES})
+                target_link_libraries(vmoni_platform PRIVATE
+                    ${WLROOTS_LIBRARIES}
+                    ${XKBCOMMON_LIBRARIES}
+                    ${PIXMAN_LIBRARIES}
+                )
             endif()
             if(LIBDRM_FOUND)
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_LIBDRM=1)

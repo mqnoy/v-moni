@@ -22,6 +22,7 @@
           pkgs.wayland-protocols
           pkgs.wayland-scanner
           pkgs.libffi
+          pkgs.libgbm
           pkgs.libxkbcommon
           pkgs.pixman
           pkgs.libdrm

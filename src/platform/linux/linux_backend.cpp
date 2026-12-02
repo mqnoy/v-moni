@@ -37,34 +37,7 @@ extern "C" {
 }
 #endif
 
-#if defined(VMONI_HAS_WLROOTS)
-// Minimal C ABI declarations for wlroots headless backend & seat.
-// Avoids C99 array-parameter syntax ([static N]) in wlroots headers under C++20.
-extern "C" {
-struct wlr_backend;
-struct wlr_output;
-struct wlr_seat;
-struct wl_display;
-struct wl_event_loop;
-
-struct wlr_backend *wlr_headless_backend_create(struct wl_event_loop *loop);
-struct wlr_output *wlr_headless_add_output(struct wlr_backend *backend, unsigned int width, unsigned int height);
-bool wlr_backend_start(struct wlr_backend *backend);
-void wlr_backend_destroy(struct wlr_backend *backend);
-void wlr_output_destroy(struct wlr_output *output);
-
-struct wlr_seat *wlr_seat_create(struct wl_display *display, const char *name);
-void wlr_seat_destroy(struct wlr_seat *wlr_seat);
-void wlr_seat_pointer_notify_motion(struct wlr_seat *wlr_seat, uint32_t time_msec, double sx, double sy);
-uint32_t wlr_seat_pointer_notify_button(struct wlr_seat *wlr_seat, uint32_t time_msec, uint32_t button,
-                                        enum wl_pointer_button_state state);
-void wlr_seat_pointer_notify_axis(struct wlr_seat *wlr_seat, uint32_t time_msec, enum wl_pointer_axis orientation,
-                                  double value, int32_t value_discrete, enum wl_pointer_axis_source source,
-                                  enum wl_pointer_axis_relative_direction relative_direction);
-void wlr_seat_pointer_notify_frame(struct wlr_seat *wlr_seat);
-void wlr_seat_keyboard_notify_key(struct wlr_seat *seat, uint32_t time_msec, uint32_t key, uint32_t state);
-}
-#endif
+#include "platform/linux/wlr_compositor_bridge.h"
 
 namespace vmoni::linux_backend {
 
@@ -244,7 +217,9 @@ struct VirtualDisplaySession {
 
     bool capture_active = false;
     uint64_t frame_counter = 0;
+    std::mutex mailbox_mutex;
     std::optional<CapturedFrame> mailbox_frame;
+    std::atomic<bool> has_client_windows{false};
 
     // Input telemetry & bounded queue
     float cursor_norm_x = 0.5f;
@@ -262,31 +237,17 @@ struct VirtualDisplaySession {
 #if defined(VMONI_HAS_WAYLAND)
     struct wl_display *wl_display_handle = nullptr;
 #endif
-#if defined(VMONI_HAS_WLROOTS)
-    struct wlr_backend *wlr_backend_handle = nullptr;
-    struct wlr_output *wlr_output_handle = nullptr;
-    struct wlr_seat *wlr_seat_handle = nullptr;
-#endif
+    vmoni_wlr_session *wlr_session = nullptr;
 
     void teardown_compositor() {
+        if (wlr_session) {
+            vmoni_wlr_destroy(wlr_session);
+            wlr_session = nullptr;
+        }
         loop_stop.store(true, std::memory_order_release);
         if (event_loop_thread.joinable()) {
             event_loop_thread.join();
         }
-#if defined(VMONI_HAS_WLROOTS)
-        if (wlr_output_handle) {
-            wlr_output_destroy(wlr_output_handle);
-            wlr_output_handle = nullptr;
-        }
-        if (wlr_seat_handle) {
-            wlr_seat_destroy(wlr_seat_handle);
-            wlr_seat_handle = nullptr;
-        }
-        if (wlr_backend_handle) {
-            wlr_backend_destroy(wlr_backend_handle);
-            wlr_backend_handle = nullptr;
-        }
-#endif
 #if defined(VMONI_HAS_WAYLAND)
         if (wl_display_handle) {
             wl_display_destroy_clients(wl_display_handle);
@@ -300,6 +261,7 @@ struct VirtualDisplaySession {
             std::filesystem::remove(wayland_socket_path + ".lock", ec);
             wayland_socket_path.clear();
         }
+        std::lock_guard<std::mutex> mlock(mailbox_mutex);
         if (mailbox_frame.has_value()) {
             close_dma_buf_if_valid(*mailbox_frame);
             mailbox_frame.reset();
@@ -516,8 +478,50 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
     const char *xdg_runtime = std::getenv("XDG_RUNTIME_DIR");
     const bool runtime_writable = (xdg_runtime && *xdg_runtime && ::access(xdg_runtime, W_OK | X_OK) == 0);
 
-#if defined(VMONI_HAS_WAYLAND)
+#if defined(VMONI_HAS_WLROOTS)
     if (runtime_writable) {
+        auto on_wlr_frame = [](void *ud, const uint8_t *rgba_data, uint32_t w, uint32_t h, uint32_t stride,
+                               bool has_clients) {
+            auto *sess = static_cast<VirtualDisplaySession *>(ud);
+            if (!sess || !rgba_data || w == 0 || h == 0) {
+                return;
+            }
+            sess->has_client_windows.store(has_clients, std::memory_order_release);
+            if (!has_clients) {
+                return;
+            }
+            CapturedFrame frame;
+            frame.width = w;
+            frame.height = h;
+            frame.stride = stride;
+            frame.timestamp_ns = steady_now_ns();
+            frame.handle_type = GpuHandleType::CpuRGBA;
+            frame.dma_buf_fd = -1;
+            const size_t bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+            frame.cpu_rgba.assign(rgba_data, rgba_data + bytes);
+
+            std::lock_guard<std::mutex> mlock(sess->mailbox_mutex);
+            frame.frame_index = ++sess->frame_counter;
+            sess->mailbox_frame = std::move(frame);
+        };
+
+        char actual_socket[128] = {};
+        char err_buf[256] = {};
+        session->wlr_session =
+            vmoni_wlr_create(desired_socket.c_str(), config.resolution.width, config.resolution.height,
+                             config.resolution.refresh_hz, config.resolution.scale, on_wlr_frame, session.get(),
+                             actual_socket, sizeof(actual_socket), err_buf, sizeof(err_buf));
+        if (session->wlr_session) {
+            session->wayland_socket = actual_socket;
+            session->wayland_socket_path = (std::filesystem::path(xdg_runtime) / actual_socket).string();
+            session->using_wayland_server = true;
+            session->using_wlroots = true;
+        }
+    }
+#endif
+
+#if defined(VMONI_HAS_WAYLAND)
+    if (!session->using_wlroots && runtime_writable) {
         session->wl_display_handle = wl_display_create();
         if (session->wl_display_handle) {
             if (wl_display_add_socket(session->wl_display_handle, desired_socket.c_str()) == 0) {
@@ -534,32 +538,6 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
             }
         }
     }
-
-#if defined(VMONI_HAS_WLROOTS)
-    if (session->wl_display_handle) {
-        struct wl_event_loop *loop = wl_display_get_event_loop(session->wl_display_handle);
-        session->wlr_backend_handle = wlr_headless_backend_create(loop);
-        if (session->wlr_backend_handle) {
-            session->wlr_output_handle =
-                wlr_headless_add_output(session->wlr_backend_handle, config.resolution.width, config.resolution.height);
-            session->wlr_seat_handle = wlr_seat_create(session->wl_display_handle, "seat0");
-            if (session->wlr_output_handle && wlr_backend_start(session->wlr_backend_handle)) {
-                session->using_wlroots = true;
-            } else {
-                if (session->wlr_output_handle) {
-                    wlr_output_destroy(session->wlr_output_handle);
-                    session->wlr_output_handle = nullptr;
-                }
-                if (session->wlr_seat_handle) {
-                    wlr_seat_destroy(session->wlr_seat_handle);
-                    session->wlr_seat_handle = nullptr;
-                }
-                wlr_backend_destroy(session->wlr_backend_handle);
-                session->wlr_backend_handle = nullptr;
-            }
-        }
-    }
-#endif
 
     if (session->wl_display_handle) {
         struct wl_display *dpy = session->wl_display_handle;
@@ -621,9 +599,15 @@ Result<DisplayInfo> LinuxVirtualDisplay::update_resolution(const DisplayId &id, 
 
     auto &session = it->second;
     session->info.config.resolution = res;
-    if (session->mailbox_frame.has_value()) {
-        close_dma_buf_if_valid(*session->mailbox_frame);
-        session->mailbox_frame.reset();
+    if (session->wlr_session) {
+        vmoni_wlr_resize(session->wlr_session, res.width, res.height, res.refresh_hz, res.scale);
+    }
+    {
+        std::lock_guard<std::mutex> mlock(session->mailbox_mutex);
+        if (session->mailbox_frame.has_value()) {
+            close_dma_buf_if_valid(*session->mailbox_frame);
+            session->mailbox_frame.reset();
+        }
     }
     return Result<DisplayInfo>::ok(session->info);
 }
@@ -701,9 +685,12 @@ Result<void> LinuxFrameCapture::stop(const DisplayId &id) {
         return Result<void>::err("Cannot stop capture; display not found: " + id);
     }
     it->second->capture_active = false;
-    if (it->second->mailbox_frame.has_value()) {
-        close_dma_buf_if_valid(*it->second->mailbox_frame);
-        it->second->mailbox_frame.reset();
+    {
+        std::lock_guard<std::mutex> mlock(it->second->mailbox_mutex);
+        if (it->second->mailbox_frame.has_value()) {
+            close_dma_buf_if_valid(*it->second->mailbox_frame);
+            it->second->mailbox_frame.reset();
+        }
     }
     return Result<void>::ok();
 }
@@ -726,11 +713,19 @@ std::optional<CapturedFrame> LinuxFrameCapture::acquire_latest_frame(const Displ
         }
         auto &session = it->second;
 
-        // Mailbox: if a DMA-BUF or composited frame was pushed, deliver the latest one immediately.
-        if (session->mailbox_frame.has_value()) {
-            CapturedFrame ready = std::move(*session->mailbox_frame);
-            session->mailbox_frame.reset();
-            return ready;
+        // Mailbox: if a real wlroots client frame was pushed, deliver the latest one immediately.
+        {
+            std::lock_guard<std::mutex> mlock(session->mailbox_mutex);
+            if (session->mailbox_frame.has_value()) {
+                CapturedFrame ready = std::move(*session->mailbox_frame);
+                session->mailbox_frame.reset();
+                return ready;
+            }
+        }
+        // When real Wayland client windows are mapped, avoid flickering back to the test pattern
+        // between compositor commits; ViewerWindow retains the last rendered texture.
+        if (session->has_client_windows.load(std::memory_order_acquire)) {
+            return std::nullopt;
         }
 
         width = session->info.config.resolution.width;
@@ -851,14 +846,11 @@ Result<void> LinuxInputInjector::send_input(const DisplayId &id, const InputEven
                     session->cursor_norm_x = std::clamp(ev.norm_x, 0.0f, 1.0f);
                     session->cursor_norm_y = std::clamp(ev.norm_y, 0.0f, 1.0f);
                 }
-#if defined(VMONI_HAS_WLROOTS)
-                if (session->wlr_seat_handle) {
+                if (session->wlr_session) {
                     const double sx = static_cast<double>(session->cursor_norm_x) * width;
                     const double sy = static_cast<double>(session->cursor_norm_y) * height;
-                    wlr_seat_pointer_notify_motion(session->wlr_seat_handle, now_ms, sx, sy);
-                    wlr_seat_pointer_notify_frame(session->wlr_seat_handle);
+                    vmoni_wlr_send_mouse_move(session->wlr_session, sx, sy);
                 }
-#endif
             } else if constexpr (std::is_same_v<T, MouseButtonEvent>) {
                 session->cursor_norm_x = std::clamp(ev.norm_x, 0.0f, 1.0f);
                 session->cursor_norm_y = std::clamp(ev.norm_y, 0.0f, 1.0f);
@@ -868,49 +860,29 @@ Result<void> LinuxInputInjector::send_input(const DisplayId &id, const InputEven
                 } else {
                     session->mouse_buttons_mask &= static_cast<uint8_t>(~bit);
                 }
-#if defined(VMONI_HAS_WLROOTS)
-                if (session->wlr_seat_handle) {
+                if (session->wlr_session) {
                     uint32_t linux_btn = kBtnLeft;
                     if (ev.button == 2) {
                         linux_btn = kBtnMiddle;
                     } else if (ev.button == 3) {
                         linux_btn = kBtnRight;
                     }
-                    wlr_seat_pointer_notify_button(session->wlr_seat_handle, now_ms, linux_btn,
-                                                   ev.pressed ? WL_POINTER_BUTTON_STATE_PRESSED
-                                                              : WL_POINTER_BUTTON_STATE_RELEASED);
-                    wlr_seat_pointer_notify_frame(session->wlr_seat_handle);
+                    const double sx = static_cast<double>(session->cursor_norm_x) * width;
+                    const double sy = static_cast<double>(session->cursor_norm_y) * height;
+                    vmoni_wlr_send_mouse_move(session->wlr_session, sx, sy);
+                    vmoni_wlr_send_mouse_button(session->wlr_session, linux_btn, ev.pressed);
                 }
-#endif
             } else if constexpr (std::is_same_v<T, MouseWheelEvent>) {
                 session->wheel_accum_y += ev.dy;
-#if defined(VMONI_HAS_WLROOTS)
-                if (session->wlr_seat_handle) {
-                    if (ev.dy != 0.0f) {
-                        wlr_seat_pointer_notify_axis(
-                            session->wlr_seat_handle, now_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
-                            static_cast<double>(ev.dy) * 15.0, static_cast<int32_t>(std::lround(ev.dy)),
-                            WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
-                    }
-                    if (ev.dx != 0.0f) {
-                        wlr_seat_pointer_notify_axis(
-                            session->wlr_seat_handle, now_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
-                            static_cast<double>(ev.dx) * 15.0, static_cast<int32_t>(std::lround(ev.dx)),
-                            WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
-                    }
-                    wlr_seat_pointer_notify_frame(session->wlr_seat_handle);
+                if (session->wlr_session) {
+                    vmoni_wlr_send_mouse_wheel(session->wlr_session, ev.dx, ev.dy);
                 }
-#endif
             } else if constexpr (std::is_same_v<T, KeyEvent>) {
                 session->last_key_scancode = ev.scancode;
                 session->last_key_pressed = ev.pressed;
-#if defined(VMONI_HAS_WLROOTS)
-                if (session->wlr_seat_handle) {
-                    wlr_seat_keyboard_notify_key(session->wlr_seat_handle, now_ms, ev.scancode,
-                                                 ev.pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
-                                                            : WL_KEYBOARD_KEY_STATE_RELEASED);
+                if (session->wlr_session) {
+                    vmoni_wlr_send_key(session->wlr_session, ev.scancode, ev.pressed);
                 }
-#endif
             }
         },
         event);
