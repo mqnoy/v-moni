@@ -30,6 +30,7 @@ struct vmoni_gnome_virtual {
 
     struct pw_thread_loop *pw_loop;
     struct pw_stream *pw_stream;
+    struct pw_buffer *held_pw_buf;
     struct spa_video_info_raw video_info;
     bool format_ready;
     bool negotiated_dmabuf;
@@ -194,7 +195,16 @@ static void on_pw_process(void *userdata) {
         }
     }
 
-    pw_stream_queue_buffer(s->pw_stream, b);
+    if (was_dmabuf) {
+        // Hold the current DMA-BUF pw_buffer for 1 frame so Mutter never overwrites
+        // the GPU surface while ViewerWindow is still sampling it (prevents flicker).
+        if (s->held_pw_buf) {
+            pw_stream_queue_buffer(s->pw_stream, s->held_pw_buf);
+        }
+        s->held_pw_buf = b;
+    } else {
+        pw_stream_queue_buffer(s->pw_stream, b);
+    }
 }
 
 static const struct pw_stream_events kPwStreamEvents = {
@@ -430,6 +440,10 @@ cleanup:
     if (s->pw_loop) {
         pw_thread_loop_stop(s->pw_loop);
         if (s->pw_stream) {
+            if (s->held_pw_buf) {
+                pw_stream_queue_buffer(s->pw_stream, s->held_pw_buf);
+                s->held_pw_buf = NULL;
+            }
             pw_stream_destroy(s->pw_stream);
             s->pw_stream = NULL;
         }

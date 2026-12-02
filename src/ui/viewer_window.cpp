@@ -106,8 +106,9 @@ bool ViewerWindow::init() {
         return false;
     }
 
-    // Mailbox / lowest-latency presentation (disable blocking VSync on viewer when possible).
-    SDL_SetRenderVSync(renderer_, 0);
+    // Enable VSync on the foreground Viewer window for tear-free / flicker-free 60+ FPS.
+    // (Manager window stays VSync=0 so Wayland occlusion never stalls the main loop.)
+    SDL_SetRenderVSync(renderer_, 1);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 
     window_id_ = SDL_GetWindowID(window_);
@@ -129,6 +130,15 @@ void ViewerWindow::close() {
         texture_ = nullptr;
     }
 #if defined(VMONI_HAS_EGL_DMABUF)
+    if (active_egl_image_ != nullptr && active_egl_display_ != nullptr) {
+        static auto fn_destroy_img =
+            reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+        if (fn_destroy_img) {
+            fn_destroy_img(active_egl_display_, active_egl_image_);
+        }
+        active_egl_image_ = nullptr;
+        active_egl_display_ = nullptr;
+    }
     if (dmabuf_gl_tex_ != 0 && renderer_) {
         SDL_FlushRenderer(renderer_);
         GLuint tex = static_cast<GLuint>(dmabuf_gl_tex_);
@@ -324,6 +334,15 @@ bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height, boo
     }
     texture_is_dmabuf_ = false;
 #if defined(VMONI_HAS_EGL_DMABUF)
+    if (active_egl_image_ != nullptr && active_egl_display_ != nullptr) {
+        static auto fn_destroy_img =
+            reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+        if (fn_destroy_img) {
+            fn_destroy_img(active_egl_display_, active_egl_image_);
+        }
+        active_egl_image_ = nullptr;
+        active_egl_display_ = nullptr;
+    }
     if (dmabuf_gl_tex_ != 0 && renderer_) {
         SDL_FlushRenderer(renderer_);
         GLuint tex = static_cast<GLuint>(dmabuf_gl_tex_);
@@ -458,10 +477,18 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
                         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(dmabuf_gl_tex_));
                         fn_bind_tex(GL_TEXTURE_2D, img);
                         glBindTexture(GL_TEXTURE_2D, 0);
+                        // Keep the newly bound EGLImage alive until the next frame replaces it
+                        // so SDL_RenderPresent never reads from a destroyed EGLImage.
+                        if (active_egl_image_ != nullptr && active_egl_display_ != nullptr) {
+                            fn_destroy_img(active_egl_display_, active_egl_image_);
+                        }
+                        active_egl_display_ = egl_dpy;
+                        active_egl_image_ = img;
                         dmabuf_ok = true;
                         last_native_hook_note_.clear();
+                    } else {
+                        fn_destroy_img(egl_dpy, img);
                     }
-                    fn_destroy_img(egl_dpy, img);
                 } else {
                     last_native_hook_note_ = "eglCreateImageKHR failed for DMA-BUF";
                 }
