@@ -608,6 +608,13 @@ TEST_CASE("SystemMonitor samples valid CPU/RAM bounds and stops cleanly", "[syst
     REQUIRE(m1.ram_total_mb > 0);
     REQUIRE(m1.ram_percent >= 0.0f);
     REQUIRE(m1.ram_percent <= 100.0f);
+#if defined(__linux__)
+    REQUIRE(!m1.cpu_core_percents.empty());
+    for (float pct : m1.cpu_core_percents) {
+        REQUIRE(pct >= 0.0f);
+        REQUIRE(pct <= 100.0f);
+    }
+#endif
 
     monitor.start(250);
     const auto snap = monitor.latest();

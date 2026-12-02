@@ -690,6 +690,26 @@ void AppUI::render_imgui_system_monitor_section() {
             ImGui::PopStyleColor();
             ImGui::PlotLines("##cpu_hist", cpu_history_.data(), static_cast<int>(cpu_history_.size()),
                              static_cast<int>(history_offset_), nullptr, 0.0f, 100.0f, ImVec2(-1.0f, 34.0f));
+            if (!sys_metrics_.cpu_core_percents.empty()) {
+                const int core_count = static_cast<int>(sys_metrics_.cpu_core_percents.size());
+                const int cols = (core_count >= 8) ? 4 : (core_count >= 4 ? 2 : 1);
+                if (ImGui::BeginTable("CpuCoresGrid", cols, ImGuiTableFlags_SizingStretchSame)) {
+                    for (int c = 0; c < core_count; ++c) {
+                        if (c % cols == 0) {
+                            ImGui::TableNextRow();
+                        }
+                        ImGui::TableSetColumnIndex(c % cols);
+                        const float pct =
+                            std::clamp(sys_metrics_.cpu_core_percents[static_cast<size_t>(c)], 0.0f, 100.0f);
+                        char clabel[32];
+                        std::snprintf(clabel, sizeof(clabel), "C%d %.0f%%", c, pct);
+                        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(pct));
+                        ImGui::ProgressBar(pct / 100.0f, ImVec2(-1.0f, 13.0f), clabel);
+                        ImGui::PopStyleColor();
+                    }
+                    ImGui::EndTable();
+                }
+            }
         }
 
         // Column 1: RAM

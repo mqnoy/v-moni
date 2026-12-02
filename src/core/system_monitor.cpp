@@ -160,7 +160,7 @@ void SystemMonitor::stop() {
 
 SystemMetrics SystemMonitor::sample_once() {
     SystemMetrics m;
-    m.cpu_percent = sample_cpu_percent();
+    m.cpu_percent = sample_cpu_percent(m.cpu_core_percents);
     sample_ram(m.ram_used_mb, m.ram_total_mb, m.ram_percent);
     m.gpus = sample_gpus();
 
@@ -175,35 +175,71 @@ SystemMetrics SystemMonitor::latest() const {
     return latest_;
 }
 
-float SystemMonitor::sample_cpu_percent() {
+float SystemMonitor::sample_cpu_percent(std::vector<float> &core_percents) {
+    core_percents.clear();
 #if defined(__linux__)
     std::ifstream f("/proc/stat");
-    std::string cpu_label;
-    uint64_t user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
-    if (!(f >> cpu_label >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal)) {
-        return 0.0f;
-    }
-    const uint64_t idle_all = idle + iowait;
-    const uint64_t non_idle = user + nice + system + irq + softirq + steal;
-    const uint64_t total = idle_all + non_idle;
+    std::string line;
+    float agg_percent = 0.0f;
+    std::vector<CpuTick> current_cores;
 
-    if (!has_prev_cpu_) {
-        prev_cpu_total_ = total;
-        prev_cpu_idle_ = idle_all;
-        has_prev_cpu_ = true;
-        return 0.0f;
+    while (std::getline(f, line)) {
+        if (line.rfind("cpu", 0) != 0) {
+            break;
+        }
+        std::istringstream iss(line);
+        std::string label;
+        uint64_t user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+        if (!(iss >> label >> user >> nice >> system >> idle)) {
+            continue;
+        }
+        iss >> iowait >> irq >> softirq >> steal;
+
+        const uint64_t idle_all = idle + iowait;
+        const uint64_t non_idle = user + nice + system + irq + softirq + steal;
+        const uint64_t total = idle_all + non_idle;
+
+        if (label == "cpu") {
+            if (!has_prev_cpu_) {
+                prev_cpu_total_ = total;
+                prev_cpu_idle_ = idle_all;
+                has_prev_cpu_ = true;
+                agg_percent = 0.0f;
+            } else {
+                const uint64_t total_delta = (total > prev_cpu_total_) ? (total - prev_cpu_total_) : 0;
+                const uint64_t idle_delta = (idle_all > prev_cpu_idle_) ? (idle_all - prev_cpu_idle_) : 0;
+                prev_cpu_total_ = total;
+                prev_cpu_idle_ = idle_all;
+                if (total_delta > 0) {
+                    const float busy = static_cast<float>(total_delta - std::min(idle_delta, total_delta));
+                    agg_percent = std::clamp((busy / static_cast<float>(total_delta)) * 100.0f, 0.0f, 100.0f);
+                }
+            }
+        } else if (label.size() > 3 && label[3] >= '0' && label[3] <= '9') {
+            current_cores.push_back(CpuTick{total, idle_all});
+        }
     }
 
-    const uint64_t total_delta = (total > prev_cpu_total_) ? (total - prev_cpu_total_) : 0;
-    const uint64_t idle_delta = (idle_all > prev_cpu_idle_) ? (idle_all - prev_cpu_idle_) : 0;
-    prev_cpu_total_ = total;
-    prev_cpu_idle_ = idle_all;
-
-    if (total_delta == 0) {
-        return 0.0f;
+    if (!current_cores.empty()) {
+        core_percents.resize(current_cores.size(), 0.0f);
+        if (prev_core_ticks_.size() == current_cores.size()) {
+            for (size_t i = 0; i < current_cores.size(); ++i) {
+                const uint64_t total_delta = (current_cores[i].total > prev_core_ticks_[i].total)
+                                                 ? (current_cores[i].total - prev_core_ticks_[i].total)
+                                                 : 0;
+                const uint64_t idle_delta = (current_cores[i].idle > prev_core_ticks_[i].idle)
+                                                ? (current_cores[i].idle - prev_core_ticks_[i].idle)
+                                                : 0;
+                if (total_delta > 0) {
+                    const float busy = static_cast<float>(total_delta - std::min(idle_delta, total_delta));
+                    core_percents[i] = std::clamp((busy / static_cast<float>(total_delta)) * 100.0f, 0.0f, 100.0f);
+                }
+            }
+        }
+        prev_core_ticks_ = std::move(current_cores);
     }
-    const float busy = static_cast<float>(total_delta - std::min(idle_delta, total_delta));
-    return std::clamp((busy / static_cast<float>(total_delta)) * 100.0f, 0.0f, 100.0f);
+
+    return agg_percent;
 
 #elif defined(_WIN32)
     FILETIME idle_ft{}, kernel_ft{}, user_ft{};
