@@ -37,6 +37,7 @@
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
+#include <wlr/xwayland.h>
 
 enum vmoni_cmd_type {
     VMONI_CMD_QUIT = 1,
@@ -70,6 +71,21 @@ struct vmoni_toplevel_view {
     bool mapped;
 };
 
+struct vmoni_xwayland_view {
+    struct wl_list link;
+    struct vmoni_wlr_session *session;
+    struct wlr_xwayland_surface *xsurface;
+    struct wlr_scene_tree *scene_tree;
+    struct wl_listener associate;
+    struct wl_listener dissociate;
+    struct wl_listener map;
+    struct wl_listener unmap;
+    struct wl_listener request_configure;
+    struct wl_listener destroy;
+    bool associated;
+    bool mapped;
+};
+
 struct vmoni_wlr_session {
     struct wl_display *display;
     struct wl_event_loop *event_loop;
@@ -84,17 +100,20 @@ struct vmoni_wlr_session {
     struct wlr_output_layout *output_layout;
     struct wlr_scene_output_layout *scene_layout;
     struct wlr_xdg_shell *xdg_shell;
+    struct wlr_xwayland *xwayland;
     struct wlr_seat *seat;
     struct wlr_keyboard keyboard;
     struct wlr_output *output;
     struct wlr_scene_output *scene_output;
 
     struct wl_listener new_xdg_toplevel;
+    struct wl_listener new_xwayland_surface;
     struct wl_listener output_frame;
     struct wl_listener output_commit;
     struct wl_listener output_destroy;
 
-    struct wl_list views; // struct vmoni_toplevel_view::link
+    struct wl_list views;          // struct vmoni_toplevel_view::link
+    struct wl_list xwayland_views; // struct vmoni_xwayland_view::link
     atomic_uint_fast32_t mapped_view_count;
 
     struct wl_event_source *cmd_source;
@@ -115,6 +134,7 @@ struct vmoni_wlr_session {
     void *user_data;
 
     char socket_name[128];
+    char xwayland_display[64];
     char init_error[256];
     bool init_done;
     bool init_ok;
@@ -444,6 +464,150 @@ static void handle_new_xdg_toplevel(struct wl_listener *listener, void *data) {
     wl_signal_add(&toplevel->events.destroy, &view->destroy);
 }
 
+static void focus_xwayland_view(struct vmoni_wlr_session *s, struct vmoni_xwayland_view *xv) {
+    if (!s || !s->seat || !xv || !xv->mapped || !xv->xsurface || !xv->xsurface->surface) {
+        return;
+    }
+    if (xv->scene_tree) {
+        wlr_scene_node_raise_to_top(&xv->scene_tree->node);
+    }
+    wlr_xwayland_surface_activate(xv->xsurface, true);
+    struct wlr_keyboard *kb = wlr_seat_get_keyboard(s->seat);
+    if (kb) {
+        wlr_seat_keyboard_notify_enter(s->seat, xv->xsurface->surface, kb->keycodes, kb->num_keycodes, &kb->modifiers);
+    }
+}
+
+static void handle_xwayland_map(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct vmoni_xwayland_view *xv = wl_container_of(listener, xv, map);
+    struct vmoni_wlr_session *s = xv->session;
+    if (!xv->xsurface || !xv->xsurface->surface) {
+        return;
+    }
+
+    xv->scene_tree = wlr_scene_subsurface_tree_create(&s->scene->tree, xv->xsurface->surface);
+    if (xv->scene_tree) {
+        if (!xv->xsurface->override_redirect) {
+            wlr_xwayland_surface_configure(xv->xsurface, 0, 0, (uint16_t)s->width, (uint16_t)s->height);
+            wlr_scene_node_set_position(&xv->scene_tree->node, 0, 0);
+        } else {
+            wlr_scene_node_set_position(&xv->scene_tree->node, xv->xsurface->x, xv->xsurface->y);
+        }
+    }
+
+    xv->mapped = true;
+    wl_list_insert(&s->xwayland_views, &xv->link);
+    atomic_fetch_add(&s->mapped_view_count, 1);
+    if (!xv->xsurface->override_redirect) {
+        focus_xwayland_view(s, xv);
+    }
+    update_pointer_focus(s, s->cursor_x, s->cursor_y, now_msec());
+}
+
+static void handle_xwayland_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct vmoni_xwayland_view *xv = wl_container_of(listener, xv, unmap);
+    if (xv->scene_tree) {
+        wlr_scene_node_destroy(&xv->scene_tree->node);
+        xv->scene_tree = NULL;
+    }
+    if (xv->mapped) {
+        xv->mapped = false;
+        wl_list_remove(&xv->link);
+        wl_list_init(&xv->link);
+        atomic_fetch_sub(&xv->session->mapped_view_count, 1);
+    }
+}
+
+static void handle_xwayland_associate(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct vmoni_xwayland_view *xv = wl_container_of(listener, xv, associate);
+    if (xv->associated || !xv->xsurface || !xv->xsurface->surface) {
+        return;
+    }
+    xv->map.notify = handle_xwayland_map;
+    wl_signal_add(&xv->xsurface->surface->events.map, &xv->map);
+    xv->unmap.notify = handle_xwayland_unmap;
+    wl_signal_add(&xv->xsurface->surface->events.unmap, &xv->unmap);
+    xv->associated = true;
+}
+
+static void handle_xwayland_dissociate(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct vmoni_xwayland_view *xv = wl_container_of(listener, xv, dissociate);
+    if (xv->associated) {
+        wl_list_remove(&xv->map.link);
+        wl_list_remove(&xv->unmap.link);
+        xv->associated = false;
+    }
+}
+
+static void handle_xwayland_request_configure(struct wl_listener *listener, void *data) {
+    struct vmoni_xwayland_view *xv = wl_container_of(listener, xv, request_configure);
+    struct wlr_xwayland_surface_configure_event *ev = (struct wlr_xwayland_surface_configure_event *)data;
+    if (!xv->xsurface || !ev) {
+        return;
+    }
+    if (!xv->xsurface->override_redirect) {
+        wlr_xwayland_surface_configure(xv->xsurface, 0, 0, (uint16_t)xv->session->width, (uint16_t)xv->session->height);
+    } else {
+        wlr_xwayland_surface_configure(xv->xsurface, ev->x, ev->y, ev->width, ev->height);
+        if (xv->scene_tree) {
+            wlr_scene_node_set_position(&xv->scene_tree->node, ev->x, ev->y);
+        }
+    }
+}
+
+static void handle_xwayland_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct vmoni_xwayland_view *xv = wl_container_of(listener, xv, destroy);
+    if (xv->scene_tree) {
+        wlr_scene_node_destroy(&xv->scene_tree->node);
+        xv->scene_tree = NULL;
+    }
+    if (xv->mapped) {
+        xv->mapped = false;
+        wl_list_remove(&xv->link);
+        atomic_fetch_sub(&xv->session->mapped_view_count, 1);
+    }
+    if (xv->associated) {
+        wl_list_remove(&xv->map.link);
+        wl_list_remove(&xv->unmap.link);
+        xv->associated = false;
+    }
+    wl_list_remove(&xv->associate.link);
+    wl_list_remove(&xv->dissociate.link);
+    wl_list_remove(&xv->request_configure.link);
+    wl_list_remove(&xv->destroy.link);
+    free(xv);
+}
+
+static void handle_new_xwayland_surface(struct wl_listener *listener, void *data) {
+    struct vmoni_wlr_session *s = wl_container_of(listener, s, new_xwayland_surface);
+    struct wlr_xwayland_surface *xsurf = (struct wlr_xwayland_surface *)data;
+
+    struct vmoni_xwayland_view *xv = calloc(1, sizeof(*xv));
+    if (!xv) {
+        return;
+    }
+    xv->session = s;
+    xv->xsurface = xsurf;
+    wl_list_init(&xv->link);
+
+    xv->associate.notify = handle_xwayland_associate;
+    wl_signal_add(&xsurf->events.associate, &xv->associate);
+
+    xv->dissociate.notify = handle_xwayland_dissociate;
+    wl_signal_add(&xsurf->events.dissociate, &xv->dissociate);
+
+    xv->request_configure.notify = handle_xwayland_request_configure;
+    wl_signal_add(&xsurf->events.request_configure, &xv->request_configure);
+
+    xv->destroy.notify = handle_xwayland_destroy;
+    wl_signal_add(&xsurf->events.destroy, &xv->destroy);
+}
+
 static void handle_output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct vmoni_wlr_session *s = wl_container_of(listener, s, output_frame);
@@ -561,6 +725,12 @@ static void apply_resize_on_loop(struct vmoni_wlr_session *s, uint32_t w, uint32
             wlr_xdg_toplevel_set_size(view->xdg_toplevel, (int32_t)w, (int32_t)h);
         }
     }
+    struct vmoni_xwayland_view *xv;
+    wl_list_for_each(xv, &s->xwayland_views, link) {
+        if (xv->mapped && xv->xsurface && !xv->xsurface->override_redirect) {
+            wlr_xwayland_surface_configure(xv->xsurface, 0, 0, (uint16_t)w, (uint16_t)h);
+        }
+    }
     wlr_output_schedule_frame(s->output);
 }
 
@@ -654,6 +824,7 @@ static void signal_init_result(struct vmoni_wlr_session *s, bool ok, const char 
 static void *compositor_thread_main(void *arg) {
     struct vmoni_wlr_session *s = (struct vmoni_wlr_session *)arg;
     wl_list_init(&s->views);
+    wl_list_init(&s->xwayland_views);
     atomic_init(&s->mapped_view_count, 0);
 
     wlr_log_init(WLR_ERROR, NULL);
@@ -701,6 +872,16 @@ static void *compositor_thread_main(void *arg) {
 
     s->seat = wlr_seat_create(s->display, "seat0");
     wlr_seat_set_capabilities(s->seat, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+
+    s->xwayland = wlr_xwayland_create(s->display, s->compositor, true);
+    if (s->xwayland) {
+        wlr_xwayland_set_seat(s->xwayland, s->seat);
+        s->new_xwayland_surface.notify = handle_new_xwayland_surface;
+        wl_signal_add(&s->xwayland->events.new_surface, &s->new_xwayland_surface);
+        if (s->xwayland->display_name && s->xwayland->display_name[0] != '\0') {
+            snprintf(s->xwayland_display, sizeof(s->xwayland_display), "%s", s->xwayland->display_name);
+        }
+    }
 
     wlr_keyboard_init(&s->keyboard, NULL, "vmoni-kbd");
     struct xkb_context *xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -788,6 +969,11 @@ cleanup:
         wl_event_source_remove(s->cmd_source);
         s->cmd_source = NULL;
     }
+    if (s->xwayland) {
+        wl_list_remove(&s->new_xwayland_surface.link);
+        wlr_xwayland_destroy(s->xwayland);
+        s->xwayland = NULL;
+    }
     if (s->xdg_shell) {
         wl_list_remove(&s->new_xdg_toplevel.link);
         s->xdg_shell = NULL;
@@ -822,7 +1008,8 @@ cleanup:
 
 vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t width, uint32_t height,
                                     uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame, void *user_data,
-                                    char *out_socket_name, size_t out_socket_len, char *err_buf, size_t err_buf_len) {
+                                    char *out_socket_name, size_t out_socket_len, char *out_xwayland_display,
+                                    size_t out_xwayland_len, char *err_buf, size_t err_buf_len) {
     struct vmoni_wlr_session *s = calloc(1, sizeof(*s));
     if (!s) {
         if (err_buf && err_buf_len > 0) {
@@ -894,6 +1081,9 @@ vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t 
 
     if (out_socket_name && out_socket_len > 0) {
         snprintf(out_socket_name, out_socket_len, "%s", s->socket_name);
+    }
+    if (out_xwayland_display && out_xwayland_len > 0) {
+        snprintf(out_xwayland_display, out_xwayland_len, "%s", s->xwayland_display);
     }
     return s;
 }
@@ -991,7 +1181,8 @@ uint32_t vmoni_wlr_client_count(const vmoni_wlr_session *s) {
 
 vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t width, uint32_t height,
                                     uint32_t refresh_hz, float scale, vmoni_wlr_frame_cb on_frame, void *user_data,
-                                    char *out_socket_name, size_t out_socket_len, char *err_buf, size_t err_buf_len) {
+                                    char *out_socket_name, size_t out_socket_len, char *out_xwayland_display,
+                                    size_t out_xwayland_len, char *err_buf, size_t err_buf_len) {
     (void)preferred_socket_name;
     (void)width;
     (void)height;
@@ -1001,6 +1192,8 @@ vmoni_wlr_session *vmoni_wlr_create(const char *preferred_socket_name, uint32_t 
     (void)user_data;
     (void)out_socket_name;
     (void)out_socket_len;
+    (void)out_xwayland_display;
+    (void)out_xwayland_len;
     if (err_buf && err_buf_len > 0) {
         snprintf(err_buf, err_buf_len, "wlroots support not compiled in");
     }

@@ -506,14 +506,16 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
         };
 
         char actual_socket[128] = {};
+        char actual_xwayland[64] = {};
         char err_buf[256] = {};
-        session->wlr_session =
-            vmoni_wlr_create(desired_socket.c_str(), config.resolution.width, config.resolution.height,
-                             config.resolution.refresh_hz, config.resolution.scale, on_wlr_frame, session.get(),
-                             actual_socket, sizeof(actual_socket), err_buf, sizeof(err_buf));
+        session->wlr_session = vmoni_wlr_create(
+            desired_socket.c_str(), config.resolution.width, config.resolution.height, config.resolution.refresh_hz,
+            config.resolution.scale, on_wlr_frame, session.get(), actual_socket, sizeof(actual_socket), actual_xwayland,
+            sizeof(actual_xwayland), err_buf, sizeof(err_buf));
         if (session->wlr_session) {
             session->wayland_socket = actual_socket;
             session->wayland_socket_path = (std::filesystem::path(xdg_runtime) / actual_socket).string();
+            session->xwayland_display = actual_xwayland;
             session->using_wayland_server = true;
             session->using_wlroots = true;
         }
@@ -561,7 +563,8 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
     session->info.state = DisplayState::Running;
     if (session->using_wlroots) {
         session->info.status_message =
-            "wlroots headless output active (WAYLAND_DISPLAY=" + session->wayland_socket + ")";
+            "wlroots active (WAYLAND_DISPLAY=" + session->wayland_socket +
+            (session->xwayland_display.empty() ? ")" : ", DISPLAY=" + session->xwayland_display + ")");
     } else if (session->using_wayland_server) {
         session->info.status_message = "Wayland server socket active (WAYLAND_DISPLAY=" + session->wayland_socket + ")";
     } else {

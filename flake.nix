@@ -23,6 +23,8 @@
           pkgs.wayland-scanner
           pkgs.libffi
           pkgs.libgbm
+          pkgs.libxcb
+          pkgs.xcbutilwm
           pkgs.libxkbcommon
           pkgs.pixman
           pkgs.libdrm
@@ -42,11 +44,11 @@
             pkgs.cmake
             pkgs.ninja
             pkgs.pkg-config
+            pkgs.makeWrapper
           ];
 
           buildInputs = [
             pkgs.sdl3
-            pkgs.imgui
             pkgs.nlohmann_json
             pkgs.catch2_3
           ]
@@ -54,11 +56,17 @@
 
           cmakeFlags = [
             "-DVMONI_BUILD_TESTS=ON"
+            "-DVMONI_IMGUI_SRC_DIR=${pkgs.imgui.src}"
           ];
 
           doCheck = true;
           checkPhase = ''
             ctest --output-on-failure
+          '';
+
+          postFixup = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            wrapProgram $out/bin/vmoni \
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.xwayland ]}
           '';
 
           meta = with pkgs.lib; {
@@ -79,14 +87,15 @@
 
           buildInputs = [
             pkgs.sdl3
-            pkgs.imgui
             pkgs.nlohmann_json
             pkgs.catch2_3
           ]
           ++ linuxBuildInputs;
 
+          VMONI_IMGUI_SRC_DIR = "${pkgs.imgui.src}";
+
           shellHook = ''
-            echo "v-moni devShell ready (C++20 / CMake / Ninja / SDL3 / wlroots / Catch2)"
+            echo "v-moni devShell ready (C++20 / CMake / Ninja / SDL3 / Dear ImGui / wlroots / Catch2)"
           '';
         };
       }

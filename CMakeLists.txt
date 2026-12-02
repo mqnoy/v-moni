@@ -133,18 +133,41 @@ if(VMONI_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
         target_link_libraries(vmoni PRIVATE vmoni_platform)
     endif()
 
-    # Locate Dear ImGui (vcpkg config or system/Nix include+lib)
-    find_package(imgui CONFIG QUIET)
-    if(imgui_FOUND)
-        target_link_libraries(vmoni PRIVATE imgui::imgui)
+    # Locate Dear ImGui (explicit source dir for NixOS/SDL3 bindings, vcpkg config, or system)
+    set(VMONI_IMGUI_SRC_DIR "" CACHE PATH "Path to Dear ImGui source directory containing backends/imgui_impl_sdl3.cpp")
+    if(NOT VMONI_IMGUI_SRC_DIR AND DEFINED ENV{VMONI_IMGUI_SRC_DIR})
+        set(VMONI_IMGUI_SRC_DIR "$ENV{VMONI_IMGUI_SRC_DIR}")
+    endif()
+
+    if(VMONI_IMGUI_SRC_DIR AND EXISTS "${VMONI_IMGUI_SRC_DIR}/backends/imgui_impl_sdl3.cpp")
+        add_library(vmoni_imgui STATIC
+            "${VMONI_IMGUI_SRC_DIR}/imgui.cpp"
+            "${VMONI_IMGUI_SRC_DIR}/imgui_draw.cpp"
+            "${VMONI_IMGUI_SRC_DIR}/imgui_tables.cpp"
+            "${VMONI_IMGUI_SRC_DIR}/imgui_widgets.cpp"
+            "${VMONI_IMGUI_SRC_DIR}/backends/imgui_impl_sdl3.cpp"
+            "${VMONI_IMGUI_SRC_DIR}/backends/imgui_impl_sdlrenderer3.cpp"
+        )
+        target_include_directories(vmoni_imgui PUBLIC
+            "${VMONI_IMGUI_SRC_DIR}"
+            "${VMONI_IMGUI_SRC_DIR}/backends"
+        )
+        target_link_libraries(vmoni_imgui PUBLIC SDL3::SDL3)
+        target_link_libraries(vmoni PRIVATE vmoni_imgui)
         target_compile_definitions(vmoni PRIVATE VMONI_HAS_IMGUI=1)
     else()
-        find_path(IMGUI_INCLUDE_DIR imgui.h)
-        find_library(IMGUI_LIBRARY NAMES imgui)
-        if(IMGUI_INCLUDE_DIR AND IMGUI_LIBRARY)
-            target_include_directories(vmoni PRIVATE ${IMGUI_INCLUDE_DIR})
-            target_link_libraries(vmoni PRIVATE ${IMGUI_LIBRARY})
+        find_package(imgui CONFIG QUIET)
+        if(imgui_FOUND)
+            target_link_libraries(vmoni PRIVATE imgui::imgui)
             target_compile_definitions(vmoni PRIVATE VMONI_HAS_IMGUI=1)
+        else()
+            find_path(IMGUI_INCLUDE_DIR imgui.h)
+            find_library(IMGUI_LIBRARY NAMES imgui)
+            if(IMGUI_INCLUDE_DIR AND IMGUI_LIBRARY)
+                target_include_directories(vmoni PRIVATE ${IMGUI_INCLUDE_DIR})
+                target_link_libraries(vmoni PRIVATE ${IMGUI_LIBRARY})
+                target_compile_definitions(vmoni PRIVATE VMONI_HAS_IMGUI=1)
+            endif()
         endif()
     endif()
 

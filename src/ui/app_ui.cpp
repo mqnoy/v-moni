@@ -44,7 +44,7 @@ AppUI::AppUI(PlatformBackend &backend) : backend_(backend) {
 #elif defined(__APPLE__)
     std::snprintf(app_exec_buf_.data(), app_exec_buf_.size(), "/System/Applications/TextEdit.app");
 #else
-    std::snprintf(app_exec_buf_.data(), app_exec_buf_.size(), "glxgears");
+    std::snprintf(app_exec_buf_.data(), app_exec_buf_.size(), "vkcube");
 #endif
 }
 
