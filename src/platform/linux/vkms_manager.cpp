@@ -44,23 +44,37 @@ std::string sanitize_vkms_name(const std::string &raw) {
 
 bool has_pkexec() { return ::access("/run/wrappers/bin/pkexec", X_OK) == 0 || ::access("/usr/bin/pkexec", X_OK) == 0; }
 
-int run_shell_via_pkexec(const std::string &script) {
-    const char *pkexec_bin =
-        (::access("/run/wrappers/bin/pkexec", X_OK) == 0) ? "/run/wrappers/bin/pkexec" : "/usr/bin/pkexec";
-    pid_t pid = ::fork();
-    if (pid < 0) {
-        return -1;
+bool has_sudo() { return ::access("/run/wrappers/bin/sudo", X_OK) == 0 || ::access("/usr/bin/sudo", X_OK) == 0; }
+
+int run_shell_privileged(const std::string &script) {
+    auto exec_helper = [&](const char *bin) -> int {
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            return -1;
+        }
+        if (pid == 0) {
+            ::execl(bin, bin, "/bin/sh", "-c", script.c_str(), static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        if (::waitpid(pid, &status, 0) < 0) {
+            return -1;
+        }
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    };
+
+    if (has_pkexec()) {
+        const char *pkexec_bin =
+            (::access("/run/wrappers/bin/pkexec", X_OK) == 0) ? "/run/wrappers/bin/pkexec" : "/usr/bin/pkexec";
+        const int rc = exec_helper(pkexec_bin);
+        if (rc == 0) {
+            return 0;
+        }
     }
-    if (pid == 0) {
-        ::execl(pkexec_bin, pkexec_bin, "/bin/sh", "-c", script.c_str(), static_cast<char *>(nullptr));
-        _exit(127);
-    }
-    int status = 0;
-    if (::waitpid(pid, &status, 0) < 0) {
-        return -1;
-    }
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
+    if (has_sudo()) {
+        const char *sudo_bin =
+            (::access("/run/wrappers/bin/sudo", X_OK) == 0) ? "/run/wrappers/bin/sudo" : "/usr/bin/sudo";
+        return exec_helper(sudo_bin);
     }
     return -1;
 }
@@ -208,10 +222,9 @@ Result<std::string> create_vkms_device(const std::string &device_name) {
         }
     }
 
-    if (!has_pkexec()) {
+    if (!has_pkexec() && !has_sudo()) {
         return Result<std::string>::err(
-            "Creating VKMS ConfigFS sub-objects requires root privileges (pkexec not found). "
-            "Run with pkexec/polkit installed or run vmoni with elevated privileges.");
+            "Creating VKMS ConfigFS sub-objects requires root privileges (pkexec/sudo not found).");
     }
 
     std::ostringstream sh;
@@ -227,8 +240,9 @@ Result<std::string> create_vkms_device(const std::string &device_name) {
        << "ln -sf \"$D/encoders/encoder0\" \"$D/connectors/connector0/possible_encoders/encoder0\"; "
        << "echo 1 > \"$D/enabled\"";
 
-    if (run_shell_via_pkexec(sh.str()) != 0) {
-        return Result<std::string>::err("Privileged VKMS creation failed or was cancelled.");
+    if (run_shell_privileged(sh.str()) != 0) {
+        return Result<std::string>::err("Privileged VKMS creation failed. Run `nix run` from a normal system terminal "
+                                        "(not a no_new_privs/sandboxed terminal) so pkexec/sudo can elevate.");
     }
     return Result<std::string>::ok(std::string(kVkmsConfigFsRoot) + "/" + safe_name);
 }
@@ -245,7 +259,7 @@ Result<void> destroy_vkms_device(const std::string &device_name) {
         return destroy_vkms_direct(safe_name);
     }
 
-    if (!has_pkexec()) {
+    if (!has_pkexec() && !has_sudo()) {
         return Result<void>::err("Cannot remove VKMS device without permission: " + dev.string());
     }
 
@@ -260,7 +274,7 @@ Result<void> destroy_vkms_device(const std::string &device_name) {
        << "\"$D/crtcs/crtc0\" \"$D/planes/plane0\" \"$D\" 2>/dev/null || true; "
        << "fi";
 
-    if (run_shell_via_pkexec(sh.str()) != 0) {
+    if (run_shell_privileged(sh.str()) != 0) {
         return Result<void>::err("Privileged VKMS teardown failed for " + dev.string());
     }
     return Result<void>::ok();
