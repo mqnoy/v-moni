@@ -68,7 +68,9 @@ bool AppUI::init() {
         return false;
     }
 
-    SDL_SetRenderVSync(renderer_, 1);
+    // Disable blocking VSync on the Manager window so an occluded Manager window on Wayland
+    // never throttles the main loop (and Viewer windows) down to 1 FPS.
+    SDL_SetRenderVSync(renderer_, 0);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
     window_id_ = SDL_GetWindowID(window_);
 
