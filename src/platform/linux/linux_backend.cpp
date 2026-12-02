@@ -961,9 +961,9 @@ Result<LaunchedProcess> LinuxAppLauncher::launch(const LaunchRequest &request) {
 
         if (!target_wayland_socket.empty()) {
             ::setenv("WAYLAND_DISPLAY", target_wayland_socket.c_str(), 1);
-            ::setenv("GDK_BACKEND", "wayland", 1);
-            ::setenv("QT_QPA_PLATFORM", "wayland", 1);
-            ::setenv("SDL_VIDEODRIVER", "wayland", 1);
+            ::setenv("GDK_BACKEND", "wayland,x11", 1);
+            ::setenv("QT_QPA_PLATFORM", "wayland;xcb", 1);
+            ::setenv("SDL_VIDEODRIVER", target_xwayland_display.empty() ? "wayland" : "wayland,x11", 1);
             ::setenv("MOZ_ENABLE_WAYLAND", "1", 1);
             ::setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1);
         }

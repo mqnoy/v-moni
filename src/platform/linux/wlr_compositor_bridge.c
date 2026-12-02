@@ -34,6 +34,8 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
@@ -860,6 +862,8 @@ static void *compositor_thread_main(void *arg) {
     s->data_device_mgr = wlr_data_device_manager_create(s->display);
 
     s->output_layout = wlr_output_layout_create(s->display);
+    wlr_xdg_output_manager_v1_create(s->display, s->output_layout);
+    wlr_viewporter_create(s->display);
     s->scene = wlr_scene_create();
     s->scene_layout = wlr_scene_attach_output_layout(s->scene, s->output_layout);
 
