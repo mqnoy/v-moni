@@ -5,6 +5,7 @@
 #include <fstream>
 #include <grp.h>
 #include <iostream>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -144,8 +145,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
+    struct sigaction sa{};
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // No SA_RESTART so Ctrl+C interrupts immediately
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
 
     ::unlink(kSocketPath);
     const int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -180,6 +185,13 @@ int main(int argc, char **argv) {
     std::cout << "vmoni-vkmsd listening on " << kSocketPath << " (group=" << group_name << ")\n" << std::flush;
 
     while (!g_stop) {
+        struct pollfd pfd{};
+        pfd.fd = srv;
+        pfd.events = POLLIN;
+        const int prc = ::poll(&pfd, 1, 250);
+        if (prc <= 0) {
+            continue;
+        }
         const int client = ::accept(srv, nullptr, nullptr);
         if (client < 0) {
             if (errno == EINTR) {
