@@ -642,10 +642,9 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
                     if (cur->bitmap_updated && cur->pixels && cur->pixels_size > 0) {
                         frame.cursor.bitmap_updated = true;
                         frame.cursor.pixels.assign(cur->pixels, cur->pixels + cur->pixels_size);
-                    } else {
-                        frame.cursor.bitmap_updated = false;
-                        frame.cursor.pixels.clear();
                     }
+                    // Note: if mailbox_frame already had a pending bitmap_updated=true that
+                    // ViewerWindow hasn't consumed yet, preserve it rather than clearing it!
                 }
             };
 
@@ -691,10 +690,9 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
                     if (cur->bitmap_updated && cur->pixels && cur->pixels_size > 0) {
                         frame.cursor.bitmap_updated = true;
                         frame.cursor.pixels.assign(cur->pixels, cur->pixels + cur->pixels_size);
-                    } else {
-                        frame.cursor.bitmap_updated = false;
-                        frame.cursor.pixels.clear();
                     }
+                    // Note: if mailbox_frame already had a pending bitmap_updated=true that
+                    // ViewerWindow hasn't consumed yet, preserve it rather than clearing it!
                 }
             };
 

@@ -241,8 +241,7 @@ static void on_pw_process(void *userdata) {
         const uint32_t src_stride =
             (buf->datas[0].chunk->stride > 0) ? (uint32_t)buf->datas[0].chunk->stride : (w * 4u);
 
-        if (buf->datas[0].type == SPA_DATA_DmaBuf && buf->datas[0].fd >= 0 && buf->datas[0].chunk->size > 0 &&
-            s->on_dmabuf) {
+        if (buf->datas[0].type == SPA_DATA_DmaBuf && buf->datas[0].fd >= 0 && s->on_dmabuf) {
             const int dup_fd = fcntl((int)buf->datas[0].fd, F_DUPFD_CLOEXEC, 0);
             if (dup_fd >= 0) {
                 const uint32_t fourcc = spa_format_to_drm_fourcc(s->video_info.format);
