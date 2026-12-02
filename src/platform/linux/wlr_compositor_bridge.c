@@ -788,6 +788,10 @@ cleanup:
         wl_event_source_remove(s->cmd_source);
         s->cmd_source = NULL;
     }
+    if (s->xdg_shell) {
+        wl_list_remove(&s->new_xdg_toplevel.link);
+        s->xdg_shell = NULL;
+    }
     wl_display_destroy_clients(s->display);
     wlr_keyboard_finish(&s->keyboard);
     if (s->scene) {
