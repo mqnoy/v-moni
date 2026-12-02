@@ -28,6 +28,7 @@ struct vmoni_gnome_virtual {
     char rd_session_id[128];
     char session_path[256];
     char stream_path[256];
+    char stream_mapping_id[128];
 
     struct pw_thread_loop *pw_loop;
     struct pw_stream *pw_stream;
@@ -469,12 +470,12 @@ static void *gnome_thread_main(void *arg) {
     snprintf(s->session_path, sizeof(s->session_path), "%s", sess_path);
     g_variant_unref(sess_res);
 
-    // 2. RecordVirtual({"cursor-mode": 2 (METADATA), "is-platform": true})
-    // cursor-mode=2 sends SPA_META_Cursor (position + RGBA bitmap) alongside DMA-BUF frames,
-    // which works reliably even when hardware cursor planes are not composited into DMA-BUF.
+    // 2. RecordVirtual({"cursor-mode": 1 (EMBEDDED), "is-platform": true})
+    // cursor-mode=1 composites the cursor directly into the DMA-BUF frame whenever the
+    // pointer is on the virtual monitor (via physical edge or RemoteDesktop mapping-id).
     GVariantBuilder rec_opts;
     g_variant_builder_init(&rec_opts, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(2));
+    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(1));
     g_variant_builder_add(&rec_opts, "{sv}", "is-platform", g_variant_new_boolean(TRUE));
 
     GVariant *stream_res = g_dbus_connection_call_sync(
@@ -490,6 +491,28 @@ static void *gnome_thread_main(void *arg) {
     g_variant_get(stream_res, "(&o)", &strm_path);
     snprintf(s->stream_path, sizeof(s->stream_path), "%s", strm_path);
     g_variant_unref(stream_res);
+
+    // 2b. Read stream Parameters["mapping-id"] (may be populated before or after Start())
+    {
+        GVariant *strm_props = g_dbus_connection_call_sync(
+            s->conn, "org.gnome.Mutter.ScreenCast", s->stream_path, "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.gnome.Mutter.ScreenCast.Stream", "Parameters"), G_VARIANT_TYPE("(v)"),
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+        if (strm_props) {
+            GVariant *params_dict = NULL;
+            g_variant_get(strm_props, "(v)", &params_dict);
+            if (params_dict) {
+                const gchar *mid = NULL;
+                if (g_variant_lookup(params_dict, "mapping-id", "&s", &mid) && mid) {
+                    snprintf(s->stream_mapping_id, sizeof(s->stream_mapping_id), "%s", mid);
+                }
+                g_variant_unref(params_dict);
+            }
+            g_variant_unref(strm_props);
+        }
+    }
+    fprintf(stderr, "[vmoni-gnome] RD session=%s id=%s stream=%s mapping-id='%s'\n", s->rd_session_path,
+            s->rd_session_id, s->stream_path, s->stream_mapping_id);
 
     // 3. Subscribe to PipeWireStreamAdded before calling Start()
     s->signal_sub_id = g_dbus_connection_signal_subscribe(
@@ -850,20 +873,37 @@ static uint64_t monotonic_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static void on_rd_call_done(GObject *source, GAsyncResult *res, gpointer user_data) {
+    const char *method = (const char *)user_data;
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+    if (ret) {
+        g_variant_unref(ret);
+    } else if (err) {
+        static uint64_t last_err_ns = 0;
+        const uint64_t now = monotonic_now_ns();
+        if (now - last_err_ns > 1000000000ull) {
+            fprintf(stderr, "[vmoni-gnome] RemoteDesktop.%s failed: %s\n", method ? method : "?", err->message);
+            last_err_ns = now;
+        }
+        g_error_free(err);
+    }
+}
+
 void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *s, double abs_x, double abs_y) {
-    if (!s || !s->conn || s->rd_session_path[0] == '\0' || s->stream_path[0] == '\0') {
+    if (!s || !s->conn || s->rd_session_path[0] == '\0' || s->stream_mapping_id[0] == '\0') {
         return;
     }
-    // Throttle pointer motion D-Bus RPCs to ~60 Hz (16 ms) so high-DPI mice don't flood Mutter.
+    // Throttle pointer motion D-Bus RPCs to ~125 Hz (8 ms) so high-DPI mice don't flood Mutter.
     const uint64_t now = monotonic_now_ns();
-    if (now - s->last_move_ns < 16000000ull) {
+    if (now - s->last_move_ns < 8000000ull) {
         return;
     }
     s->last_move_ns = now;
     g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
                            "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerMotionAbsolute",
-                           g_variant_new("(sdd)", s->stream_path, abs_x, abs_y), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
-                           NULL, NULL);
+                           g_variant_new("(sdd)", s->stream_mapping_id, abs_x, abs_y), NULL, G_DBUS_CALL_FLAGS_NONE, -1,
+                           NULL, on_rd_call_done, (gpointer) "NotifyPointerMotionAbsolute");
 }
 
 void vmoni_gnome_send_mouse_button(vmoni_gnome_virtual *s, uint32_t linux_button, bool pressed) {
@@ -873,7 +913,7 @@ void vmoni_gnome_send_mouse_button(vmoni_gnome_virtual *s, uint32_t linux_button
     g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
                            "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerButton",
                            g_variant_new("(ib)", (gint32)linux_button, pressed ? TRUE : FALSE), NULL,
-                           G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+                           G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_rd_call_done, (gpointer) "NotifyPointerButton");
 }
 
 void vmoni_gnome_send_mouse_wheel(vmoni_gnome_virtual *s, double dx, double dy) {
