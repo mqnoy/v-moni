@@ -66,9 +66,21 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
     if (!param || id != SPA_PARAM_Format) {
         return;
     }
-    if (spa_format_video_raw_parse(param, &s->video_info) >= 0) {
-        s->format_ready = true;
+    if (spa_format_video_raw_parse(param, &s->video_info) < 0) {
+        return;
     }
+    s->format_ready = true;
+
+    // Negotiate PipeWire buffers so the stream transitions from PAUSED -> STREAMING,
+    // which triggers GNOME Mutter to expose the MetaVirtualMonitor in Display Settings.
+    uint8_t buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    const struct spa_pod *params[1];
+    params[0] =
+        spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
+                                   SPA_POD_CHOICE_RANGE_Int(8, 2, 16), SPA_PARAM_BUFFERS_dataType,
+                                   SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)));
+    pw_stream_update_params(s->pw_stream, params, 1);
 }
 
 static void on_pw_process(void *userdata) {
@@ -153,7 +165,9 @@ static bool start_pipewire_consumer(struct vmoni_gnome_virtual *s, uint32_t node
     uint8_t pod_buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     struct spa_rectangle size_val = SPA_RECTANGLE(s->req_width, s->req_height);
-    struct spa_fraction fps_val = SPA_FRACTION(s->req_hz, 1);
+    struct spa_fraction fps_def = SPA_FRACTION(s->req_hz, 1);
+    struct spa_fraction fps_min = SPA_FRACTION(0, 1);
+    struct spa_fraction fps_max = SPA_FRACTION(s->req_hz, 1);
 
     const struct spa_pod *params[1];
     params[0] = spa_pod_builder_add_object(
@@ -161,7 +175,9 @@ static bool start_pipewire_consumer(struct vmoni_gnome_virtual *s, uint32_t node
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
         SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx,
                                SPA_VIDEO_FORMAT_RGBA),
-        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size_val), SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps_val));
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size_val), SPA_FORMAT_VIDEO_framerate,
+        SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max), SPA_FORMAT_VIDEO_maxFramerate,
+        SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max));
 
     const int rc =
         pw_stream_connect(s->pw_stream, PW_DIRECTION_INPUT, node_id,
