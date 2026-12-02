@@ -667,7 +667,7 @@ void AppUI::render_imgui_display_creator_section() {
         ImGui::SameLine();
         ImGui::Checkbox("Temporary Primary", &new_temp_primary_);
 
-        if (ImGui::Button("Create Virtual Display")) {
+        if (ImGui::Button("Create Virtual Display##create_display_btn")) {
             create_virtual_display();
         }
     }
