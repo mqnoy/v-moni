@@ -658,9 +658,14 @@ static void handle_output_commit(struct wl_listener *listener, void *data) {
         return;
     }
 
+    uint32_t read_fmt = wlr_texture_preferred_read_format(tex);
+    if (read_fmt == DRM_FORMAT_INVALID) {
+        read_fmt = DRM_FORMAT_ABGR8888;
+    }
+
     struct wlr_texture_read_pixels_options opts = {
         .data = s->readback_buf,
-        .format = DRM_FORMAT_ABGR8888, // Little-endian R,G,B,A bytes == SDL_PIXELFORMAT_RGBA32
+        .format = read_fmt,
         .stride = stride,
         .dst_x = 0,
         .dst_y = 0,
@@ -670,6 +675,25 @@ static void handle_output_commit(struct wl_listener *listener, void *data) {
     wlr_texture_destroy(tex);
 
     if (ok) {
+        if (read_fmt == DRM_FORMAT_ARGB8888 || read_fmt == DRM_FORMAT_XRGB8888) {
+            // Little-endian BGRA/BGRX -> RGBA32 expected by SDL_PIXELFORMAT_RGBA32
+            const size_t pixel_count = (size_t)w * (size_t)h;
+            uint8_t *px = s->readback_buf;
+            for (size_t i = 0; i < pixel_count; ++i) {
+                const uint8_t b = px[0];
+                px[0] = px[2];
+                px[2] = b;
+                px[3] = 255;
+                px += 4;
+            }
+        } else if (read_fmt == DRM_FORMAT_XBGR8888) {
+            const size_t pixel_count = (size_t)w * (size_t)h;
+            uint8_t *px = s->readback_buf;
+            for (size_t i = 0; i < pixel_count; ++i) {
+                px[3] = 255;
+                px += 4;
+            }
+        }
         const bool has_clients = atomic_load(&s->mapped_view_count) > 0;
         s->on_frame(s->user_data, s->readback_buf, w, h, stride, has_clients);
     }
