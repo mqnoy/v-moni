@@ -823,6 +823,43 @@ static void signal_init_result(struct vmoni_wlr_session *s, bool ok, const char 
     pthread_mutex_unlock(&s->init_mu);
 }
 
+static void ensure_render_drm_device_env(void) {
+    if (getenv("WLR_RENDER_DRM_DEVICE") != NULL) {
+        return;
+    }
+    // On headless wlroots backends, explicitly point WLR_RENDER_DRM_DEVICE at a Mesa DRM render
+    // node (e.g. Intel i915 / AMD) when available so GLES2 + linux-dmabuf + XWayland GLAMOR work.
+    char fallback_node[64] = {0};
+    for (int idx = 128; idx < 136; ++idx) {
+        char dev_path[64];
+        snprintf(dev_path, sizeof(dev_path), "/dev/dri/renderD%d", idx);
+        if (access(dev_path, R_OK | W_OK) != 0) {
+            continue;
+        }
+        if (fallback_node[0] == '\0') {
+            snprintf(fallback_node, sizeof(fallback_node), "%s", dev_path);
+        }
+        char vendor_path[128];
+        snprintf(vendor_path, sizeof(vendor_path), "/sys/class/drm/renderD%d/device/vendor", idx);
+        FILE *vf = fopen(vendor_path, "r");
+        if (vf) {
+            char vbuf[32] = {0};
+            if (fgets(vbuf, sizeof(vbuf), vf)) {
+                // Prefer non-NVIDIA (0x10de) Mesa nodes (Intel 0x8086, AMD 0x1002) for XWayland GLAMOR
+                if (strstr(vbuf, "10de") == NULL) {
+                    fclose(vf);
+                    setenv("WLR_RENDER_DRM_DEVICE", dev_path, 0);
+                    return;
+                }
+            }
+            fclose(vf);
+        }
+    }
+    if (fallback_node[0] != '\0') {
+        setenv("WLR_RENDER_DRM_DEVICE", fallback_node, 0);
+    }
+}
+
 static void *compositor_thread_main(void *arg) {
     struct vmoni_wlr_session *s = (struct vmoni_wlr_session *)arg;
     wl_list_init(&s->views);
@@ -830,6 +867,7 @@ static void *compositor_thread_main(void *arg) {
     atomic_init(&s->mapped_view_count, 0);
 
     wlr_log_init(WLR_ERROR, NULL);
+    ensure_render_drm_device_env();
 
     s->display = wl_display_create();
     if (!s->display) {
