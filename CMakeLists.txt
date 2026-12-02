@@ -1,0 +1,141 @@
+cmake_minimum_required(VERSION 3.24)
+project(vmoni VERSION 0.1.0 LANGUAGES C CXX)
+
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(VMONI_BUILD_TESTS "Build Catch2 unit tests" ON)
+option(VMONI_BUILD_APP "Build vmoni GUI application" ON)
+
+find_package(nlohmann_json CONFIG REQUIRED)
+
+# --- Core library (Pure C++20, zero GUI/OS dependencies) ---
+file(GLOB_RECURSE VMONI_CORE_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp"
+)
+
+add_library(vmoni_core STATIC ${VMONI_CORE_SOURCES})
+target_include_directories(vmoni_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(vmoni_core PUBLIC nlohmann_json::nlohmann_json)
+if(MSVC)
+    target_compile_options(vmoni_core PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(vmoni_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# --- Platform library (Linux/NixOS, Windows, macOS) ---
+if(UNIX AND NOT APPLE)
+    file(GLOB_RECURSE VMONI_PLATFORM_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/linux/*.cpp"
+    )
+elseif(WIN32)
+    file(GLOB_RECURSE VMONI_PLATFORM_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/windows/*.cpp"
+    )
+elseif(APPLE)
+    file(GLOB_RECURSE VMONI_PLATFORM_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/*.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos/*.mm"
+    )
+endif()
+
+if(VMONI_PLATFORM_SOURCES)
+    add_library(vmoni_platform STATIC ${VMONI_PLATFORM_SOURCES})
+    target_include_directories(vmoni_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(vmoni_platform PUBLIC vmoni_core)
+
+    if(UNIX AND NOT APPLE)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(WAYLAND_SERVER QUIET wayland-server)
+            pkg_check_modules(WLROOTS QUIET wlroots-0.20 wlroots-0.19 wlroots-0.18 wlroots)
+            pkg_check_modules(LIBDRM QUIET libdrm)
+            if(WAYLAND_SERVER_FOUND)
+                target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_WAYLAND=1)
+                target_include_directories(vmoni_platform PRIVATE ${WAYLAND_SERVER_INCLUDE_DIRS})
+                target_link_libraries(vmoni_platform PRIVATE ${WAYLAND_SERVER_LIBRARIES})
+            endif()
+            if(WLROOTS_FOUND)
+                target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_WLROOTS=1 WLR_USE_UNSTABLE=1)
+                target_include_directories(vmoni_platform PRIVATE ${WLROOTS_INCLUDE_DIRS})
+                target_link_libraries(vmoni_platform PRIVATE ${WLROOTS_LIBRARIES})
+            endif()
+            if(LIBDRM_FOUND)
+                target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_LIBDRM=1)
+                target_include_directories(vmoni_platform PRIVATE ${LIBDRM_INCLUDE_DIRS})
+                target_link_libraries(vmoni_platform PRIVATE ${LIBDRM_LIBRARIES})
+            endif()
+        endif()
+    elseif(WIN32)
+        target_link_libraries(vmoni_platform PRIVATE d3d11 dxgi user32 gdi32)
+    elseif(APPLE)
+        target_link_libraries(vmoni_platform PRIVATE
+            "-framework CoreGraphics"
+            "-framework CoreFoundation"
+            "-framework AppKit"
+            "-framework ApplicationServices"
+            "-framework Metal"
+            "-framework IOSurface"
+            "-framework ScreenCaptureKit"
+        )
+    endif()
+endif()
+
+# --- GUI Application (SDL3 + Dear ImGui) ---
+if(VMONI_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+    find_package(SDL3 CONFIG REQUIRED)
+
+    file(GLOB_RECURSE VMONI_UI_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/*.cpp"
+    )
+
+    add_executable(vmoni
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp"
+        ${VMONI_UI_SOURCES}
+    )
+    target_include_directories(vmoni PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(vmoni PRIVATE vmoni_core SDL3::SDL3)
+    if(TARGET vmoni_platform)
+        target_link_libraries(vmoni PRIVATE vmoni_platform)
+    endif()
+
+    # Locate Dear ImGui (vcpkg config or system/Nix include+lib)
+    find_package(imgui CONFIG QUIET)
+    if(imgui_FOUND)
+        target_link_libraries(vmoni PRIVATE imgui::imgui)
+        target_compile_definitions(vmoni PRIVATE VMONI_HAS_IMGUI=1)
+    else()
+        find_path(IMGUI_INCLUDE_DIR imgui.h)
+        find_library(IMGUI_LIBRARY NAMES imgui)
+        if(IMGUI_INCLUDE_DIR AND IMGUI_LIBRARY)
+            target_include_directories(vmoni PRIVATE ${IMGUI_INCLUDE_DIR})
+            target_link_libraries(vmoni PRIVATE ${IMGUI_LIBRARY})
+            target_compile_definitions(vmoni PRIVATE VMONI_HAS_IMGUI=1)
+        endif()
+    endif()
+
+    install(TARGETS vmoni RUNTIME DESTINATION bin)
+endif()
+
+# --- Unit Tests (Catch2 v3) ---
+if(VMONI_BUILD_TESTS)
+    enable_testing()
+    file(GLOB_RECURSE VMONI_TEST_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp"
+    )
+    if(VMONI_TEST_SOURCES)
+        find_package(Catch2 3 CONFIG REQUIRED)
+        add_executable(vmoni_tests ${VMONI_TEST_SOURCES})
+        target_include_directories(vmoni_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_link_libraries(vmoni_tests PRIVATE vmoni_core Catch2::Catch2WithMain)
+        include(CTest)
+        include(Catch)
+        catch_discover_tests(vmoni_tests)
+    endif()
+endif()
