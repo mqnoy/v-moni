@@ -632,11 +632,43 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
                 std::memcpy(frame.cpu_rgba.data(), pixel_data, bytes);
             };
 
+            auto on_gnome_dmabuf = [](void *ud, int dmabuf_fd, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset,
+                                      uint32_t drm_fourcc, uint64_t modifier) {
+                auto *sess = static_cast<VirtualDisplaySession *>(ud);
+                if (!sess || dmabuf_fd < 0 || w == 0 || h == 0) {
+                    if (dmabuf_fd >= 0) {
+                        ::close(dmabuf_fd);
+                    }
+                    return;
+                }
+                sess->has_client_windows.store(true, std::memory_order_release);
+
+                std::lock_guard<std::mutex> mlock(sess->mailbox_mutex);
+                if (sess->mailbox_frame.has_value()) {
+                    close_dma_buf_if_valid(*sess->mailbox_frame);
+                } else {
+                    sess->mailbox_frame.emplace();
+                }
+                auto &frame = *sess->mailbox_frame;
+                frame.width = w;
+                frame.height = h;
+                frame.stride = stride;
+                frame.timestamp_ns = steady_now_ns();
+                frame.handle_type = GpuHandleType::VulkanDmaBuf;
+                frame.dma_buf_fd = dmabuf_fd;
+                frame.dma_buf_offset = offset;
+                frame.dma_buf_fourcc = drm_fourcc;
+                frame.dma_buf_modifier = modifier;
+                frame.is_bgra = false;
+                frame.cpu_rgba.clear();
+                frame.frame_index = ++sess->frame_counter;
+            };
+
             uint32_t pw_node_id = 0;
             char err_buf[256] = {};
-            session->gnome_session = vmoni_gnome_virtual_create(config.resolution.width, config.resolution.height,
-                                                                config.resolution.refresh_hz, on_gnome_frame,
-                                                                session.get(), &pw_node_id, err_buf, sizeof(err_buf));
+            session->gnome_session = vmoni_gnome_virtual_create(
+                config.resolution.width, config.resolution.height, config.resolution.refresh_hz, on_gnome_frame,
+                on_gnome_dmabuf, session.get(), &pw_node_id, err_buf, sizeof(err_buf));
             if (!session->gnome_session) {
                 return Result<DisplayInfo>::err(std::string("GNOME Mutter virtual monitor failed: ") + err_buf);
             }

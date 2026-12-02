@@ -5,6 +5,17 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(VMONI_HAS_EGL_DMABUF)
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GL/gl.h>
+#include <drm_fourcc.h>
+#include <unistd.h>
+#ifndef GL_GLEXT_PROTOTYPES
+typedef void (*PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(GLenum target, void *image);
+#endif
+#endif
+
 namespace vmoni::ui {
 
 namespace {
@@ -77,7 +88,18 @@ bool ViewerWindow::init() {
         return false;
     }
 
+#if defined(VMONI_HAS_EGL_DMABUF)
+    // Prefer OpenGL/GLES2 renderer on Linux so SDL3 holds an active EGL context for zero-copy DMA-BUF import.
+    renderer_ = SDL_CreateRenderer(window_, "opengl");
+    if (!renderer_) {
+        renderer_ = SDL_CreateRenderer(window_, "opengles2");
+    }
+    if (!renderer_) {
+        renderer_ = SDL_CreateRenderer(window_, nullptr);
+    }
+#else
     renderer_ = SDL_CreateRenderer(window_, nullptr);
+#endif
     if (!renderer_) {
         SDL_DestroyWindow(window_);
         window_ = nullptr;
@@ -106,6 +128,15 @@ void ViewerWindow::close() {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
     }
+#if defined(VMONI_HAS_EGL_DMABUF)
+    if (dmabuf_gl_tex_ != 0 && renderer_) {
+        SDL_FlushRenderer(renderer_);
+        GLuint tex = static_cast<GLuint>(dmabuf_gl_tex_);
+        glDeleteTextures(1, &tex);
+        dmabuf_gl_tex_ = 0;
+    }
+#endif
+    texture_is_dmabuf_ = false;
     if (renderer_) {
         SDL_DestroyRenderer(renderer_);
         renderer_ = nullptr;
@@ -283,13 +314,24 @@ bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height, boo
     if (!renderer_ || width == 0 || height == 0) {
         return false;
     }
-    if (texture_ && texture_width_ == width && texture_height_ == height && texture_is_bgra_ == is_bgra) {
+    if (texture_ && !texture_is_dmabuf_ && texture_width_ == width && texture_height_ == height &&
+        texture_is_bgra_ == is_bgra) {
         return true;
     }
     if (texture_) {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
     }
+    texture_is_dmabuf_ = false;
+#if defined(VMONI_HAS_EGL_DMABUF)
+    if (dmabuf_gl_tex_ != 0 && renderer_) {
+        SDL_FlushRenderer(renderer_);
+        GLuint tex = static_cast<GLuint>(dmabuf_gl_tex_);
+        glDeleteTextures(1, &tex);
+        dmabuf_gl_tex_ = 0;
+    }
+#endif
+    texture_is_dmabuf_ = false;
 
     texture_ = SDL_CreateTexture(renderer_, is_bgra ? SDL_PIXELFORMAT_BGRX32 : SDL_PIXELFORMAT_RGBA32,
                                  SDL_TEXTUREACCESS_STREAMING, static_cast<int>(width), static_cast<int>(height));
@@ -338,11 +380,100 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
             configured = true;
         }
         break;
-    case GpuHandleType::VulkanDmaBuf:
-        // Vulkan DMA-BUF import requires VkImage / external memory interop on the Vulkan renderer.
-        // Record diagnostic note and allow fallback to cpu_rgba if provided.
+    case GpuHandleType::VulkanDmaBuf: {
+#if defined(VMONI_HAS_EGL_DMABUF)
+        if (frame.dma_buf_fd >= 0) {
+            SDL_FlushRenderer(renderer_);
+            EGLDisplay egl_dpy = eglGetCurrentDisplay();
+            static auto fn_create_img =
+                reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+            static auto fn_destroy_img =
+                reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+            static auto fn_bind_tex = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+                eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+
+            bool dmabuf_ok = false;
+            if (egl_dpy != EGL_NO_DISPLAY && fn_create_img && fn_destroy_img && fn_bind_tex) {
+                const uint32_t fourcc = frame.dma_buf_fourcc != 0 ? frame.dma_buf_fourcc : DRM_FORMAT_XRGB8888;
+                EGLint attribs[24];
+                int ai = 0;
+                attribs[ai++] = EGL_WIDTH;
+                attribs[ai++] = static_cast<EGLint>(frame.width);
+                attribs[ai++] = EGL_HEIGHT;
+                attribs[ai++] = static_cast<EGLint>(frame.height);
+                attribs[ai++] = EGL_LINUX_DRM_FOURCC_EXT;
+                attribs[ai++] = static_cast<EGLint>(fourcc);
+                attribs[ai++] = EGL_DMA_BUF_PLANE0_FD_EXT;
+                attribs[ai++] = frame.dma_buf_fd;
+                attribs[ai++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT;
+                attribs[ai++] = static_cast<EGLint>(frame.dma_buf_offset);
+                attribs[ai++] = EGL_DMA_BUF_PLANE0_PITCH_EXT;
+                attribs[ai++] = static_cast<EGLint>(frame.stride > 0 ? frame.stride : frame.width * 4u);
+                if (frame.dma_buf_modifier != DRM_FORMAT_MOD_INVALID) {
+                    attribs[ai++] = EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
+                    attribs[ai++] = static_cast<EGLint>(frame.dma_buf_modifier & 0xFFFFFFFFu);
+                    attribs[ai++] = EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT;
+                    attribs[ai++] = static_cast<EGLint>((frame.dma_buf_modifier >> 32) & 0xFFFFFFFFu);
+                }
+                attribs[ai++] = EGL_NONE;
+
+                EGLImageKHR img = fn_create_img(egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
+                if (img != EGL_NO_IMAGE_KHR) {
+                    if (!texture_is_dmabuf_ || dmabuf_gl_tex_ == 0 || texture_width_ != frame.width ||
+                        texture_height_ != frame.height) {
+                        if (texture_) {
+                            SDL_DestroyTexture(texture_);
+                            texture_ = nullptr;
+                        }
+                        if (dmabuf_gl_tex_ != 0) {
+                            GLuint old_tex = static_cast<GLuint>(dmabuf_gl_tex_);
+                            glDeleteTextures(1, &old_tex);
+                            dmabuf_gl_tex_ = 0;
+                        }
+                        GLuint new_tex = 0;
+                        glGenTextures(1, &new_tex);
+                        glBindTexture(GL_TEXTURE_2D, new_tex);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                        dmabuf_gl_tex_ = static_cast<uint32_t>(new_tex);
+
+                        const char *rname = SDL_GetRendererName(renderer_);
+                        const bool is_gles2 = (rname && std::strcmp(rname, "opengles2") == 0);
+                        SDL_SetNumberProperty(props,
+                                              is_gles2 ? SDL_PROP_TEXTURE_CREATE_OPENGLES2_TEXTURE_NUMBER
+                                                       : SDL_PROP_TEXTURE_CREATE_OPENGL_TEXTURE_NUMBER,
+                                              static_cast<Sint64>(dmabuf_gl_tex_));
+                        texture_ = SDL_CreateTextureWithProperties(renderer_, props);
+                        if (texture_) {
+                            texture_width_ = frame.width;
+                            texture_height_ = frame.height;
+                            texture_is_dmabuf_ = true;
+                            SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
+                        }
+                    }
+
+                    if (texture_ && dmabuf_gl_tex_ != 0) {
+                        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(dmabuf_gl_tex_));
+                        fn_bind_tex(GL_TEXTURE_2D, img);
+                        glBindTexture(GL_TEXTURE_2D, 0);
+                        dmabuf_ok = true;
+                        last_native_hook_note_.clear();
+                    }
+                    fn_destroy_img(egl_dpy, img);
+                } else {
+                    last_native_hook_note_ = "eglCreateImageKHR failed for DMA-BUF";
+                }
+            }
+            ::close(frame.dma_buf_fd);
+            SDL_DestroyProperties(props);
+            return dmabuf_ok;
+        }
+#endif
         last_native_hook_note_ = "Vulkan DMA-BUF fd=" + std::to_string(frame.dma_buf_fd);
         break;
+    }
     default:
         break;
     }

@@ -8,6 +8,8 @@
 
 #if defined(VMONI_HAS_GNOME_PIPEWIRE)
 
+#include <drm_fourcc.h>
+#include <fcntl.h>
 #include <gio/gio.h>
 #include <linux/input-event-codes.h>
 #include <pipewire/pipewire.h>
@@ -30,6 +32,7 @@ struct vmoni_gnome_virtual {
     struct pw_stream *pw_stream;
     struct spa_video_info_raw video_info;
     bool format_ready;
+    bool negotiated_dmabuf;
 
     uint32_t req_width;
     uint32_t req_height;
@@ -44,6 +47,7 @@ struct vmoni_gnome_virtual {
     size_t rgba_cap;
 
     vmoni_gnome_frame_cb on_frame;
+    vmoni_gnome_dmabuf_cb on_dmabuf;
     void *user_data;
 
     char init_error[256];
@@ -95,18 +99,39 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
     const int32_t stride = (int32_t)(w * 4u);
     const int32_t size = (int32_t)((size_t)stride * (size_t)h);
 
-    fprintf(stderr, "[vmoni-gnome] PipeWire format negotiated: %ux%u fmt=%u fps=%u/%u\n", w, h,
-            (unsigned)s->video_info.format, s->video_info.framerate.num, s->video_info.framerate.denom);
+    const bool has_modifier = (spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier) != NULL);
+    s->negotiated_dmabuf = has_modifier;
+
+    fprintf(stderr, "[vmoni-gnome] PipeWire format negotiated: %ux%u fmt=%u mod=0x%llx (%s)\n", w, h,
+            (unsigned)s->video_info.format, (unsigned long long)s->video_info.modifier,
+            has_modifier ? "DMA-BUF" : "MemFd");
 
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const struct spa_pod *params[1];
+    const int32_t data_types = has_modifier ? ((1 << SPA_DATA_DmaBuf) | (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))
+                                            : ((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
     params[0] = spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_buffers,
         SPA_POD_CHOICE_RANGE_Int(8, 2, 16), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1), SPA_PARAM_BUFFERS_size,
         SPA_POD_Int(size), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)));
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(data_types));
     pw_stream_update_params(s->pw_stream, params, 1);
+}
+
+static uint32_t spa_format_to_drm_fourcc(enum spa_video_format fmt) {
+    switch (fmt) {
+    case SPA_VIDEO_FORMAT_BGRx:
+        return DRM_FORMAT_XRGB8888;
+    case SPA_VIDEO_FORMAT_BGRA:
+        return DRM_FORMAT_ARGB8888;
+    case SPA_VIDEO_FORMAT_RGBx:
+        return DRM_FORMAT_XBGR8888;
+    case SPA_VIDEO_FORMAT_RGBA:
+        return DRM_FORMAT_ABGR8888;
+    default:
+        return DRM_FORMAT_XRGB8888;
+    }
 }
 
 static void on_pw_process(void *userdata) {
@@ -125,32 +150,47 @@ static void on_pw_process(void *userdata) {
     }
 
     struct spa_buffer *buf = b->buffer;
-    if (s->format_ready && s->on_frame && buf->n_datas > 0 && buf->datas[0].data != NULL && buf->datas[0].chunk &&
-        buf->datas[0].chunk->size > 0) {
-        const uint32_t w = s->video_info.size.width;
-        const uint32_t h = s->video_info.size.height;
+    bool delivered = false;
+    bool was_dmabuf = false;
+    const uint32_t w = s->video_info.size.width;
+    const uint32_t h = s->video_info.size.height;
+
+    if (s->format_ready && w > 0 && h > 0 && buf->n_datas > 0 && buf->datas[0].chunk) {
         const uint32_t src_stride =
             (buf->datas[0].chunk->stride > 0) ? (uint32_t)buf->datas[0].chunk->stride : (w * 4u);
-        if (w > 0 && h > 0 && buf->datas[0].chunk->size >= (uint32_t)((h - 1u) * src_stride + w * 4u)) {
+
+        if (buf->datas[0].type == SPA_DATA_DmaBuf && buf->datas[0].fd >= 0 && s->on_dmabuf) {
+            const int dup_fd = fcntl((int)buf->datas[0].fd, F_DUPFD_CLOEXEC, 0);
+            if (dup_fd >= 0) {
+                const uint32_t fourcc = spa_format_to_drm_fourcc(s->video_info.format);
+                s->on_dmabuf(s->user_data, dup_fd, w, h, src_stride, buf->datas[0].chunk->offset, fourcc,
+                             s->video_info.modifier);
+                delivered = true;
+                was_dmabuf = true;
+            }
+        } else if (s->on_frame && buf->datas[0].data != NULL &&
+                   buf->datas[0].chunk->size >= (uint32_t)((h - 1u) * src_stride + w * 4u)) {
             const uint8_t *src_base = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
             const bool is_bgra =
                 (s->video_info.format == SPA_VIDEO_FORMAT_BGRx || s->video_info.format == SPA_VIDEO_FORMAT_BGRA);
-            // Zero-swizzle, zero-intermediate-copy handoff directly to SDL3 GPU texture
             s->on_frame(s->user_data, src_base, w, h, src_stride, is_bgra);
+            delivered = true;
+        }
+    }
 
-            ++s->pw_fps_frames;
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-            if (s->pw_fps_window_ns == 0) {
-                s->pw_fps_window_ns = now_ns;
-            } else if (now_ns - s->pw_fps_window_ns >= 2000000000ull) {
-                const double secs = (double)(now_ns - s->pw_fps_window_ns) / 1e9;
-                fprintf(stderr, "[vmoni-gnome] Mutter PipeWire rate: %.1f FPS (%ux%u %s)\n",
-                        (double)s->pw_fps_frames / secs, w, h, is_bgra ? "BGRX32" : "RGBA32");
-                s->pw_fps_frames = 0;
-                s->pw_fps_window_ns = now_ns;
-            }
+    if (delivered) {
+        ++s->pw_fps_frames;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (s->pw_fps_window_ns == 0) {
+            s->pw_fps_window_ns = now_ns;
+        } else if (now_ns - s->pw_fps_window_ns >= 2000000000ull) {
+            const double secs = (double)(now_ns - s->pw_fps_window_ns) / 1e9;
+            fprintf(stderr, "[vmoni-gnome] Mutter PipeWire rate: %.1f FPS (%ux%u %s)\n",
+                    (double)s->pw_fps_frames / secs, w, h, was_dmabuf ? "DMA-BUF ZERO-COPY" : "MemFd BGRX32");
+            s->pw_fps_frames = 0;
+            s->pw_fps_window_ns = now_ns;
         }
     }
 
@@ -186,15 +226,40 @@ static bool start_pipewire_consumer(struct vmoni_gnome_virtual *s, uint32_t node
         return false;
     }
 
-    uint8_t pod_buf[1024];
+    uint8_t pod_buf[2048];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
     struct spa_rectangle size_val = SPA_RECTANGLE(s->req_width, s->req_height);
     struct spa_fraction fps_def = SPA_FRACTION(s->req_hz, 1);
     struct spa_fraction fps_min = SPA_FRACTION(0, 1);
     struct spa_fraction fps_max = SPA_FRACTION(s->req_hz, 1);
 
-    const struct spa_pod *params[1];
-    params[0] = spa_pod_builder_add_object(
+    const struct spa_pod *params[2];
+    uint32_t n_params = 0;
+
+    // Pod 0: Zero-copy DMA-BUF preferred (advertises DRM_FORMAT_MOD_LINEAR + INVALID)
+    if (s->on_dmabuf) {
+        struct spa_pod_frame obj_frame;
+        struct spa_pod_frame choice_frame;
+        spa_pod_builder_push_object(&b, &obj_frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+        spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
+                            SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
+                            SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA,
+                                                   SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_RGBA),
+                            SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size_val), SPA_FORMAT_VIDEO_framerate,
+                            SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max), SPA_FORMAT_VIDEO_maxFramerate,
+                            SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max), 0);
+        spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier,
+                             SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+        spa_pod_builder_push_choice(&b, &choice_frame, SPA_CHOICE_Enum, 0);
+        spa_pod_builder_long(&b, (int64_t)DRM_FORMAT_MOD_LINEAR);
+        spa_pod_builder_long(&b, (int64_t)DRM_FORMAT_MOD_LINEAR);
+        spa_pod_builder_long(&b, (int64_t)DRM_FORMAT_MOD_INVALID);
+        spa_pod_builder_pop(&b, &choice_frame);
+        params[n_params++] = (const struct spa_pod *)spa_pod_builder_pop(&b, &obj_frame);
+    }
+
+    // Pod 1: MemFd fallback
+    params[n_params++] = spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
         SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_BGRx,
@@ -203,9 +268,9 @@ static bool start_pipewire_consumer(struct vmoni_gnome_virtual *s, uint32_t node
         SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max), SPA_FORMAT_VIDEO_maxFramerate,
         SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max));
 
-    const int rc =
-        pw_stream_connect(s->pw_stream, PW_DIRECTION_INPUT, node_id,
-                          (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params, 1);
+    const int rc = pw_stream_connect(s->pw_stream, PW_DIRECTION_INPUT, node_id,
+                                     (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
+                                     params, n_params);
 
     pw_thread_loop_unlock(s->pw_loop);
 
@@ -431,8 +496,9 @@ bool vmoni_gnome_virtual_available(void) {
 }
 
 vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height, uint32_t refresh_hz,
-                                                vmoni_gnome_frame_cb on_frame, void *user_data,
-                                                uint32_t *out_pw_node_id, char *err_buf, size_t err_buf_len) {
+                                                vmoni_gnome_frame_cb on_frame, vmoni_gnome_dmabuf_cb on_dmabuf,
+                                                void *user_data, uint32_t *out_pw_node_id, char *err_buf,
+                                                size_t err_buf_len) {
     struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)calloc(1, sizeof(*s));
     if (!s) {
         if (err_buf && err_buf_len > 0)
@@ -443,6 +509,7 @@ vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height,
     s->req_height = height > 0 ? height : 1080u;
     s->req_hz = refresh_hz > 0 ? refresh_hz : 60u;
     s->on_frame = on_frame;
+    s->on_dmabuf = on_dmabuf;
     s->user_data = user_data;
 
     pthread_mutex_init(&s->mu, NULL);
@@ -738,12 +805,14 @@ void vmoni_gnome_send_key(vmoni_gnome_virtual *s, uint32_t sdl_scancode, bool pr
 bool vmoni_gnome_virtual_available(void) { return false; }
 
 vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height, uint32_t refresh_hz,
-                                                vmoni_gnome_frame_cb on_frame, void *user_data,
-                                                uint32_t *out_pw_node_id, char *err_buf, size_t err_buf_len) {
+                                                vmoni_gnome_frame_cb on_frame, vmoni_gnome_dmabuf_cb on_dmabuf,
+                                                void *user_data, uint32_t *out_pw_node_id, char *err_buf,
+                                                size_t err_buf_len) {
     (void)width;
     (void)height;
     (void)refresh_hz;
     (void)on_frame;
+    (void)on_dmabuf;
     (void)user_data;
     (void)out_pw_node_id;
     if (err_buf && err_buf_len > 0) {

@@ -80,6 +80,8 @@ class ViewerWindow {
     uint32_t texture_width_ = 0;
     uint32_t texture_height_ = 0;
     bool texture_is_bgra_ = false;
+    bool texture_is_dmabuf_ = false;
+    uint32_t dmabuf_gl_tex_ = 0;
     bool has_frame_ = false;
     bool open_ = false;
     bool pointer_lock_ = false;

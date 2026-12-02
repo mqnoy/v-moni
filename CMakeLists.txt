@@ -144,6 +144,24 @@ if(VMONI_BUILD_APP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
         target_link_libraries(vmoni PRIVATE vmoni_platform)
     endif()
 
+    if(UNIX AND NOT APPLE)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(VMONI_EGL QUIET egl)
+            pkg_check_modules(VMONI_GL QUIET gl)
+            pkg_check_modules(VMONI_DRM QUIET libdrm)
+            if(VMONI_EGL_FOUND AND VMONI_GL_FOUND)
+                target_compile_definitions(vmoni PRIVATE VMONI_HAS_EGL_DMABUF=1)
+                target_include_directories(vmoni PRIVATE
+                    ${VMONI_EGL_INCLUDE_DIRS}
+                    ${VMONI_GL_INCLUDE_DIRS}
+                    ${VMONI_DRM_INCLUDE_DIRS}
+                )
+                target_link_libraries(vmoni PRIVATE ${VMONI_EGL_LIBRARIES} ${VMONI_GL_LIBRARIES})
+            endif()
+        endif()
+    endif()
+
     # Locate Dear ImGui (explicit source dir for NixOS/SDL3 bindings, vcpkg config, or system)
     set(VMONI_IMGUI_SRC_DIR "" CACHE PATH "Path to Dear ImGui source directory containing backends/imgui_impl_sdl3.cpp")
     if(NOT VMONI_IMGUI_SRC_DIR AND DEFINED ENV{VMONI_IMGUI_SRC_DIR})

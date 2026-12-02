@@ -29,6 +29,7 @@
           pkgs.pixman
           pkgs.libdrm
           pkgs.mesa
+          pkgs.libglvnd
           pkgs.vulkan-headers
           pkgs.vulkan-loader
           pkgs.xwayland

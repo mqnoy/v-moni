@@ -13,14 +13,18 @@ typedef struct vmoni_gnome_virtual vmoni_gnome_virtual;
 typedef void (*vmoni_gnome_frame_cb)(void *user_data, const uint8_t *pixel_data, uint32_t width, uint32_t height,
                                      uint32_t stride, bool is_bgra);
 
+typedef void (*vmoni_gnome_dmabuf_cb)(void *user_data, int dmabuf_fd, uint32_t width, uint32_t height, uint32_t stride,
+                                      uint32_t offset, uint32_t drm_fourcc, uint64_t modifier);
+
 /// Returns true if GNOME Mutter ScreenCast D-Bus service is reachable on the session bus.
 bool vmoni_gnome_virtual_available(void);
 
 /// Creates a native 3rd extended monitor inside GNOME (Mutter) via RecordVirtual + PipeWire.
 /// No root/sudo/vkms required; appears immediately in GNOME Settings -> Displays.
 vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height, uint32_t refresh_hz,
-                                                vmoni_gnome_frame_cb on_frame, void *user_data,
-                                                uint32_t *out_pw_node_id, char *err_buf, size_t err_buf_len);
+                                                vmoni_gnome_frame_cb on_frame, vmoni_gnome_dmabuf_cb on_dmabuf,
+                                                void *user_data, uint32_t *out_pw_node_id, char *err_buf,
+                                                size_t err_buf_len);
 
 /// Stops the Mutter ScreenCast session and PipeWire stream, removing the virtual monitor.
 void vmoni_gnome_virtual_destroy(vmoni_gnome_virtual *session);
