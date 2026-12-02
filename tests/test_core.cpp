@@ -596,3 +596,21 @@ TEST_CASE("DisplayManager::reset_all and RAII destructor perform full cleanup", 
         REQUIRE(capture_stop_count == 1);
     }
 }
+
+#include "core/system_monitor.hpp"
+
+TEST_CASE("SystemMonitor samples valid CPU/RAM bounds and stops cleanly", "[system_monitor]") {
+    vmoni::SystemMonitor monitor;
+    const auto m1 = monitor.sample_once();
+    REQUIRE(m1.sample_count == 1);
+    REQUIRE(m1.cpu_percent >= 0.0f);
+    REQUIRE(m1.cpu_percent <= 100.0f);
+    REQUIRE(m1.ram_total_mb > 0);
+    REQUIRE(m1.ram_percent >= 0.0f);
+    REQUIRE(m1.ram_percent <= 100.0f);
+
+    monitor.start(250);
+    const auto snap = monitor.latest();
+    REQUIRE(snap.sample_count >= 2);
+    monitor.stop();
+}

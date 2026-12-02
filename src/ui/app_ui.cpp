@@ -92,6 +92,7 @@ bool AppUI::init() {
 #endif
 
     running_ = true;
+    system_monitor_.start(1000);
     run_preflight();
     refresh_displays();
 
@@ -101,6 +102,8 @@ bool AppUI::init() {
 }
 
 void AppUI::shutdown() {
+    system_monitor_.stop();
+
     // Close all open interactive viewers and stop capture streams first.
     std::vector<DisplayId> open_ids;
     open_ids.reserve(viewers_.size());
@@ -507,6 +510,22 @@ void AppUI::update() {
     }
 
     refresh_processes();
+
+    const SystemMetrics m = system_monitor_.latest();
+    if (m.sample_count != last_sys_sample_) {
+        last_sys_sample_ = m.sample_count;
+        sys_metrics_ = m;
+        cpu_history_[history_offset_] = m.cpu_percent;
+        ram_history_[history_offset_] = m.ram_percent;
+        float primary_gpu_util = 0.0f;
+        for (const auto &g : m.gpus) {
+            if (g.utilization_percent >= 0.0f) {
+                primary_gpu_util = std::max(primary_gpu_util, g.utilization_percent);
+            }
+        }
+        gpu_history_[history_offset_] = primary_gpu_util;
+        history_offset_ = (history_offset_ + 1) % cpu_history_.size();
+    }
 }
 
 void AppUI::render() {
@@ -564,6 +583,8 @@ void AppUI::render_imgui_dashboard() {
         ImGui::Separator();
 
         render_imgui_preflight_section();
+        ImGui::Spacing();
+        render_imgui_system_monitor_section();
         ImGui::Spacing();
 
         if (ImGui::BeginTable("MainColumns", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
@@ -637,6 +658,92 @@ void AppUI::render_imgui_preflight_section() {
                 ImGui::Unindent();
             }
         }
+    }
+}
+
+void AppUI::render_imgui_system_monitor_section() {
+    if (!ImGui::CollapsingHeader("System Monitor (CPU / RAM / GPU)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        return;
+    }
+
+    auto usage_color = [](float pct) -> ImVec4 {
+        if (pct >= 85.0f) {
+            return ImVec4(0.92f, 0.28f, 0.28f, 1.0f);
+        }
+        if (pct >= 60.0f) {
+            return ImVec4(0.94f, 0.72f, 0.22f, 1.0f);
+        }
+        return ImVec4(0.26f, 0.76f, 0.46f, 1.0f);
+    };
+
+    if (ImGui::BeginTable("SysMonTable", 3, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
+        ImGui::TableNextRow();
+
+        // Column 0: CPU
+        ImGui::TableSetColumnIndex(0);
+        {
+            const float cpu = std::clamp(sys_metrics_.cpu_percent, 0.0f, 100.0f);
+            char overlay[64];
+            std::snprintf(overlay, sizeof(overlay), "CPU: %.1f%%", cpu);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(cpu));
+            ImGui::ProgressBar(cpu / 100.0f, ImVec2(-1.0f, 18.0f), overlay);
+            ImGui::PopStyleColor();
+            ImGui::PlotLines("##cpu_hist", cpu_history_.data(), static_cast<int>(cpu_history_.size()),
+                             static_cast<int>(history_offset_), nullptr, 0.0f, 100.0f, ImVec2(-1.0f, 34.0f));
+        }
+
+        // Column 1: RAM
+        ImGui::TableSetColumnIndex(1);
+        {
+            const float ram = std::clamp(sys_metrics_.ram_percent, 0.0f, 100.0f);
+            char overlay[96];
+            std::snprintf(overlay, sizeof(overlay), "RAM: %.1f / %.1f GB (%.1f%%)",
+                          static_cast<double>(sys_metrics_.ram_used_mb) / 1024.0,
+                          static_cast<double>(sys_metrics_.ram_total_mb) / 1024.0, ram);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(ram));
+            ImGui::ProgressBar(ram / 100.0f, ImVec2(-1.0f, 18.0f), overlay);
+            ImGui::PopStyleColor();
+            ImGui::PlotLines("##ram_hist", ram_history_.data(), static_cast<int>(ram_history_.size()),
+                             static_cast<int>(history_offset_), nullptr, 0.0f, 100.0f, ImVec2(-1.0f, 34.0f));
+        }
+
+        // Column 2: GPU(s)
+        ImGui::TableSetColumnIndex(2);
+        {
+            if (sys_metrics_.gpus.empty()) {
+                ImGui::TextDisabled("GPU telemetry unavailable");
+            } else {
+                for (size_t i = 0; i < sys_metrics_.gpus.size(); ++i) {
+                    const auto &g = sys_metrics_.gpus[i];
+                    const float util =
+                        (g.utilization_percent >= 0.0f) ? std::clamp(g.utilization_percent, 0.0f, 100.0f) : 0.0f;
+                    char overlay[128];
+                    if (g.utilization_percent >= 0.0f) {
+                        if (g.vram_total_mb > 0 && g.temperature_c >= 0) {
+                            std::snprintf(overlay, sizeof(overlay), "%.0f%% | %llu/%llu MB | %dC", util,
+                                          static_cast<unsigned long long>(g.vram_used_mb),
+                                          static_cast<unsigned long long>(g.vram_total_mb), g.temperature_c);
+                        } else if (g.vram_total_mb > 0) {
+                            std::snprintf(overlay, sizeof(overlay), "%.0f%% | %llu/%llu MB", util,
+                                          static_cast<unsigned long long>(g.vram_used_mb),
+                                          static_cast<unsigned long long>(g.vram_total_mb));
+                        } else if (g.temperature_c >= 0) {
+                            std::snprintf(overlay, sizeof(overlay), "%.0f%% | %dC", util, g.temperature_c);
+                        } else {
+                            std::snprintf(overlay, sizeof(overlay), "%.0f%%", util);
+                        }
+                    } else {
+                        std::snprintf(overlay, sizeof(overlay), "N/A");
+                    }
+                    ImGui::TextUnformatted(g.name.c_str());
+                    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, usage_color(util));
+                    ImGui::ProgressBar(util / 100.0f, ImVec2(-1.0f, 16.0f), overlay);
+                    ImGui::PopStyleColor();
+                }
+            }
+        }
+
+        ImGui::EndTable();
     }
 }
 
@@ -876,6 +983,7 @@ void AppUI::render_imgui_app_launcher_section() {
 
 void AppUI::render_imgui_dashboard() {}
 void AppUI::render_imgui_preflight_section() {}
+void AppUI::render_imgui_system_monitor_section() {}
 void AppUI::render_imgui_display_creator_section() {}
 void AppUI::render_imgui_display_list_section() {}
 void AppUI::render_imgui_app_launcher_section() {}

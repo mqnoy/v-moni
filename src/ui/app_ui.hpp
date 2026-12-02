@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/system_monitor.hpp"
 #include "platform/interfaces.hpp"
 #include "ui/viewer_window.hpp"
 
@@ -80,6 +81,7 @@ class AppUI {
     // Dear ImGui dashboard rendering (active when VMONI_USE_IMGUI_SDL3 == 1)
     void render_imgui_dashboard();
     void render_imgui_preflight_section();
+    void render_imgui_system_monitor_section();
     void render_imgui_display_creator_section();
     void render_imgui_display_list_section();
     void render_imgui_app_launcher_section();
@@ -127,6 +129,15 @@ class AppUI {
     // Status bar
     std::string status_message_;
     bool status_is_error_ = false;
+
+    // System monitor (background 1 Hz sampler + 60-sample sparkline history)
+    SystemMonitor system_monitor_;
+    SystemMetrics sys_metrics_;
+    uint64_t last_sys_sample_ = 0;
+    std::array<float, 60> cpu_history_{};
+    std::array<float, 60> ram_history_{};
+    std::array<float, 60> gpu_history_{};
+    size_t history_offset_ = 0;
 
     // Fallback UI clickable buttons rebuilt each frame
     std::vector<FallbackButton> fallback_buttons_;
