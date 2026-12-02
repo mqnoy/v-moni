@@ -810,7 +810,7 @@ void AppUI::render_imgui_display_creator_section() {
         ImGui::Checkbox("Temporary Primary", &new_temp_primary_);
 
         static const char *kModeItems[] = {"Isolated App Display (wlroots + Interactive Viewer)",
-                                           "OS Extended Monitor (3rd Monitor — Auto: GNOME/Hyprland/Sway/VKMS)"};
+                                           "OS Extended Monitor (3rd Monitor - Auto: GNOME/Hyprland/Sway/VKMS)"};
         ImGui::Combo("Display Mode", &new_display_mode_, kModeItems, 2);
 
         if (new_display_mode_ == 0 && gpus_.size() > 1) {
@@ -855,7 +855,7 @@ void AppUI::render_imgui_display_list_section() {
             ImGui::BeginChild(("card_" + id).c_str(), ImVec2(0.0f, 0.0f),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
 
-            ImGui::Text("%s (%s) — %ux%u @ %uHz (%.2fx) [%s | %s]", d.config.name.c_str(), id.c_str(),
+            ImGui::Text("%s (%s) - %ux%u @ %uHz (%.2fx) [%s | %s]", d.config.name.c_str(), id.c_str(),
                         d.config.resolution.width, d.config.resolution.height, d.config.resolution.refresh_hz,
                         d.config.resolution.scale,
                         d.config.mode == DisplayMode::ExtendedOS ? "Extended OS" : "Isolated",

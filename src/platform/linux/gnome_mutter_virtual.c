@@ -236,11 +236,12 @@ static void *gnome_thread_main(void *arg) {
     snprintf(s->session_path, sizeof(s->session_path), "%s", sess_path);
     g_variant_unref(sess_res);
 
-    // 2. RecordVirtual({"cursor-mode": 1, "is-platform": false})
+    // 2. RecordVirtual({"cursor-mode": 1, "is-platform": true})
+    // is-platform=TRUE exposes the virtual monitor in GNOME Settings -> Displays as a real 3rd monitor.
     GVariantBuilder rec_opts;
     g_variant_builder_init(&rec_opts, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(1));
-    g_variant_builder_add(&rec_opts, "{sv}", "is-platform", g_variant_new_boolean(FALSE));
+    g_variant_builder_add(&rec_opts, "{sv}", "is-platform", g_variant_new_boolean(TRUE));
 
     GVariant *stream_res = g_dbus_connection_call_sync(
         s->conn, "org.gnome.Mutter.ScreenCast", s->session_path, "org.gnome.Mutter.ScreenCast.Session", "RecordVirtual",
