@@ -32,6 +32,8 @@
           pkgs.vulkan-headers
           pkgs.vulkan-loader
           pkgs.xwayland
+          pkgs.glib
+          pkgs.pipewire
         ];
       in
       {

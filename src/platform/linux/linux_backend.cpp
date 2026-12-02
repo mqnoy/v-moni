@@ -1,4 +1,5 @@
 #include "platform/linux/linux_backend.hpp"
+#include "platform/linux/gnome_mutter_virtual.h"
 #include "platform/linux/vkms_manager.hpp"
 
 #include <algorithm>
@@ -292,9 +293,13 @@ struct VirtualDisplaySession {
     std::string wayland_socket_path;
     std::string xwayland_display;
     std::string vkms_device_name;
+    std::string hyprland_output_name;
     bool using_wayland_server = false;
     bool using_wlroots = false;
     bool using_vkms = false;
+    bool using_gnome_mutter = false;
+    bool using_hyprland = false;
+    vmoni_gnome_virtual *gnome_session = nullptr;
 
     bool capture_active = false;
     uint64_t frame_counter = 0;
@@ -321,6 +326,17 @@ struct VirtualDisplaySession {
     vmoni_wlr_session *wlr_session = nullptr;
 
     void teardown_compositor() {
+        if (gnome_session) {
+            vmoni_gnome_virtual_destroy(gnome_session);
+            gnome_session = nullptr;
+            using_gnome_mutter = false;
+        }
+        if (using_hyprland && !hyprland_output_name.empty()) {
+            const std::string cmd = "hyprctl output remove " + hyprland_output_name + " >/dev/null 2>&1";
+            [[maybe_unused]] int rc = std::system(cmd.c_str());
+            using_hyprland = false;
+            hyprland_output_name.clear();
+        }
         if (using_vkms && !vkms_device_name.empty()) {
             (void)vkms::destroy_vkms_device(vkms_device_name);
             using_vkms = false;
@@ -537,8 +553,31 @@ std::vector<PreflightCheck> LinuxVirtualDisplay::run_preflight() {
         checks.push_back(std::move(cap_check));
     }
 
-    // 5. OS Extended Monitor (VKMS ConfigFS — works across all Linux DEs/WMs)
-    checks.push_back(vkms::run_vkms_preflight());
+    // 5. OS Extended Monitor (Auto: GNOME Mutter / Hyprland / Sway / VKMS)
+    if (vmoni_gnome_virtual_available()) {
+        PreflightCheck chk;
+        chk.name = "OS Extended Monitor (GNOME Mutter)";
+        chk.required = false;
+        chk.passed = true;
+        chk.message = "GNOME Mutter ScreenCast (RecordVirtual + PipeWire) ready — zero-sudo 3rd monitor supported";
+        checks.push_back(std::move(chk));
+    } else if (std::getenv("HYPRLAND_INSTANCE_SIGNATURE") && find_executable_in_path("hyprctl")) {
+        PreflightCheck chk;
+        chk.name = "OS Extended Monitor (Hyprland)";
+        chk.required = false;
+        chk.passed = true;
+        chk.message = "Hyprland headless output (`hyprctl output create headless`) ready";
+        checks.push_back(std::move(chk));
+    } else if (std::getenv("SWAYSOCK") && find_executable_in_path("swaymsg")) {
+        PreflightCheck chk;
+        chk.name = "OS Extended Monitor (Sway)";
+        chk.required = false;
+        chk.passed = true;
+        chk.message = "Sway headless output (`swaymsg create_output`) ready";
+        checks.push_back(std::move(chk));
+    } else {
+        checks.push_back(vkms::run_vkms_preflight());
+    }
 
     return checks;
 }
@@ -564,6 +603,91 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
 
     if (config.mode == DisplayMode::ExtendedOS) {
         const uint64_t seq = state_->socket_seq.fetch_add(1, std::memory_order_relaxed);
+
+        // 1. GNOME (Mutter): RecordVirtual + PipeWire (appears directly in GNOME Displays, zero root!)
+        if (vmoni_gnome_virtual_available()) {
+            auto on_gnome_frame = [](void *ud, const uint8_t *rgba_data, uint32_t w, uint32_t h, uint32_t stride) {
+                auto *sess = static_cast<VirtualDisplaySession *>(ud);
+                if (!sess || !rgba_data || w == 0 || h == 0) {
+                    return;
+                }
+                sess->has_client_windows.store(true, std::memory_order_release);
+                CapturedFrame frame;
+                frame.width = w;
+                frame.height = h;
+                frame.stride = stride;
+                frame.timestamp_ns = steady_now_ns();
+                frame.handle_type = GpuHandleType::CpuRGBA;
+                frame.dma_buf_fd = -1;
+                const size_t bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+                frame.cpu_rgba.assign(rgba_data, rgba_data + bytes);
+
+                std::lock_guard<std::mutex> mlock(sess->mailbox_mutex);
+                frame.frame_index = ++sess->frame_counter;
+                sess->mailbox_frame = std::move(frame);
+            };
+
+            uint32_t pw_node_id = 0;
+            char err_buf[256] = {};
+            session->gnome_session = vmoni_gnome_virtual_create(config.resolution.width, config.resolution.height,
+                                                                config.resolution.refresh_hz, on_gnome_frame,
+                                                                session.get(), &pw_node_id, err_buf, sizeof(err_buf));
+            if (!session->gnome_session) {
+                return Result<DisplayInfo>::err(std::string("GNOME Mutter virtual monitor failed: ") + err_buf);
+            }
+            session->using_gnome_mutter = true;
+            session->info.native_handle = "pipewire-node-" + std::to_string(pw_node_id);
+            session->info.state = DisplayState::Running;
+            session->info.status_message = "GNOME Mutter 3rd Monitor active (PipeWire node " +
+                                           std::to_string(pw_node_id) +
+                                           ") — visible in GNOME Settings -> Displays & live in Viewer";
+
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (state_->displays.find(config.id) != state_->displays.end()) {
+                session->teardown_compositor();
+                return Result<DisplayInfo>::err("Virtual display already exists: " + config.id);
+            }
+            state_->displays.emplace(config.id, session);
+            return Result<DisplayInfo>::ok(session->info);
+        }
+
+        // 2. Hyprland: hyprctl output create headless
+        if (std::getenv("HYPRLAND_INSTANCE_SIGNATURE") && find_executable_in_path("hyprctl")) {
+            const std::string out_name = "VMONI-" + std::to_string(seq);
+            const std::string create_cmd = "hyprctl output create headless " + out_name + " >/dev/null 2>&1";
+            if (std::system(create_cmd.c_str()) == 0) {
+                std::ostringstream mode_cmd;
+                mode_cmd << "hyprctl keyword monitor " << out_name << "," << config.resolution.width << "x"
+                         << config.resolution.height << "@" << config.resolution.refresh_hz << ",auto,"
+                         << config.resolution.scale << " >/dev/null 2>&1";
+                [[maybe_unused]] int mrc = std::system(mode_cmd.str().c_str());
+
+                session->using_hyprland = true;
+                session->hyprland_output_name = out_name;
+                session->info.native_handle = out_name;
+                session->info.state = DisplayState::Running;
+                session->info.status_message = "Hyprland headless output active (" + out_name + ")";
+
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                state_->displays.emplace(config.id, session);
+                return Result<DisplayInfo>::ok(session->info);
+            }
+        }
+
+        // 3. Sway: swaymsg create_output
+        if (std::getenv("SWAYSOCK") && find_executable_in_path("swaymsg")) {
+            if (std::system("swaymsg create_output >/dev/null 2>&1") == 0) {
+                session->info.native_handle = "HEADLESS-" + std::to_string(seq);
+                session->info.state = DisplayState::Running;
+                session->info.status_message = "Sway headless output created";
+
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                state_->displays.emplace(config.id, session);
+                return Result<DisplayInfo>::ok(session->info);
+            }
+        }
+
+        // 4. Universal fallback: VKMS ConfigFS (for KDE/X11/generic DRM compositors)
         const std::string dev_name = sanitize_socket_component(config.id) + "_" + std::to_string(seq);
         auto vkms_res = vkms::create_vkms_device(dev_name);
         if (!vkms_res.is_ok()) {

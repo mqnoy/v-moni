@@ -1,0 +1,437 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "platform/linux/gnome_mutter_virtual.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(VMONI_HAS_GNOME_PIPEWIRE)
+
+#include <gio/gio.h>
+#include <pipewire/pipewire.h>
+#include <pthread.h>
+#include <spa/param/video/format-utils.h>
+#include <spa/pod/builder.h>
+#include <time.h>
+
+struct vmoni_gnome_virtual {
+    GDBusConnection *conn;
+    GMainContext *gctx;
+    GMainLoop *gloop;
+    guint signal_sub_id;
+    char session_path[256];
+    char stream_path[256];
+
+    struct pw_thread_loop *pw_loop;
+    struct pw_stream *pw_stream;
+    struct spa_video_info_raw video_info;
+    bool format_ready;
+
+    uint32_t req_width;
+    uint32_t req_height;
+    uint32_t req_hz;
+    uint32_t pw_node_id;
+
+    uint8_t *rgba_buf;
+    size_t rgba_cap;
+
+    vmoni_gnome_frame_cb on_frame;
+    void *user_data;
+
+    char init_error[256];
+    bool init_done;
+    bool init_ok;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t thread;
+    bool thread_started;
+};
+
+static void signal_ready(struct vmoni_gnome_virtual *s, bool ok, const char *err) {
+    pthread_mutex_lock(&s->mu);
+    if (!s->init_done) {
+        s->init_ok = ok;
+        if (err && *err) {
+            snprintf(s->init_error, sizeof(s->init_error), "%s", err);
+        }
+        s->init_done = true;
+        pthread_cond_signal(&s->cv);
+    }
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
+    struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)userdata;
+    if (!param || id != SPA_PARAM_Format) {
+        return;
+    }
+    if (spa_format_video_raw_parse(param, &s->video_info) >= 0) {
+        s->format_ready = true;
+    }
+}
+
+static void on_pw_process(void *userdata) {
+    struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)userdata;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(s->pw_stream);
+    if (!b) {
+        return;
+    }
+
+    struct spa_buffer *buf = b->buffer;
+    if (s->format_ready && s->on_frame && buf->n_datas > 0 && buf->datas[0].data != NULL && buf->datas[0].chunk &&
+        buf->datas[0].chunk->size > 0) {
+        const uint32_t w = s->video_info.size.width;
+        const uint32_t h = s->video_info.size.height;
+        const uint32_t src_stride =
+            (buf->datas[0].chunk->stride > 0) ? (uint32_t)buf->datas[0].chunk->stride : (w * 4u);
+        const uint32_t dst_stride = w * 4u;
+        const size_t needed = (size_t)dst_stride * (size_t)h;
+
+        if (w > 0 && h > 0 && buf->datas[0].chunk->size >= (uint32_t)((h - 1u) * src_stride + dst_stride)) {
+            if (s->rgba_cap < needed) {
+                uint8_t *grown = (uint8_t *)realloc(s->rgba_buf, needed);
+                if (grown) {
+                    s->rgba_buf = grown;
+                    s->rgba_cap = needed;
+                }
+            }
+            if (s->rgba_buf && s->rgba_cap >= needed) {
+                const uint8_t *src_base = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
+                const bool swap_rb =
+                    (s->video_info.format == SPA_VIDEO_FORMAT_BGRx || s->video_info.format == SPA_VIDEO_FORMAT_BGRA);
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint8_t *src_row = src_base + (size_t)y * src_stride;
+                    uint8_t *dst_row = s->rgba_buf + (size_t)y * dst_stride;
+                    if (swap_rb) {
+                        for (uint32_t x = 0; x < w; ++x) {
+                            dst_row[x * 4 + 0] = src_row[x * 4 + 2];
+                            dst_row[x * 4 + 1] = src_row[x * 4 + 1];
+                            dst_row[x * 4 + 2] = src_row[x * 4 + 0];
+                            dst_row[x * 4 + 3] = 255;
+                        }
+                    } else {
+                        memcpy(dst_row, src_row, dst_stride);
+                    }
+                }
+                s->on_frame(s->user_data, s->rgba_buf, w, h, dst_stride);
+            }
+        }
+    }
+
+    pw_stream_queue_buffer(s->pw_stream, b);
+}
+
+static const struct pw_stream_events kPwStreamEvents = {
+    .version = PW_VERSION_STREAM_EVENTS,
+    .param_changed = on_pw_param_changed,
+    .process = on_pw_process,
+};
+
+static bool start_pipewire_consumer(struct vmoni_gnome_virtual *s, uint32_t node_id) {
+    pw_init(NULL, NULL);
+    s->pw_loop = pw_thread_loop_new("vmoni-gnome-pw", NULL);
+    if (!s->pw_loop) {
+        return false;
+    }
+
+    pw_thread_loop_lock(s->pw_loop);
+
+    struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
+                                                    PW_KEY_MEDIA_ROLE, "Screen", NULL);
+
+    s->pw_stream =
+        pw_stream_new_simple(pw_thread_loop_get_loop(s->pw_loop), "v-moni-virtual", props, &kPwStreamEvents, s);
+
+    if (!s->pw_stream) {
+        pw_thread_loop_unlock(s->pw_loop);
+        pw_thread_loop_destroy(s->pw_loop);
+        s->pw_loop = NULL;
+        return false;
+    }
+
+    uint8_t pod_buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+    struct spa_rectangle size_val = SPA_RECTANGLE(s->req_width, s->req_height);
+    struct spa_fraction fps_val = SPA_FRACTION(s->req_hz, 1);
+
+    const struct spa_pod *params[1];
+    params[0] = spa_pod_builder_add_object(
+        &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
+        SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx,
+                               SPA_VIDEO_FORMAT_RGBA),
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size_val), SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fps_val));
+
+    const int rc =
+        pw_stream_connect(s->pw_stream, PW_DIRECTION_INPUT, node_id,
+                          (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params, 1);
+
+    pw_thread_loop_unlock(s->pw_loop);
+
+    if (rc < 0 || pw_thread_loop_start(s->pw_loop) < 0) {
+        pw_thread_loop_lock(s->pw_loop);
+        pw_stream_destroy(s->pw_stream);
+        s->pw_stream = NULL;
+        pw_thread_loop_unlock(s->pw_loop);
+        pw_thread_loop_destroy(s->pw_loop);
+        s->pw_loop = NULL;
+        return false;
+    }
+
+    return true;
+}
+
+static void on_pipewire_stream_added(GDBusConnection *conn, const gchar *sender_name, const gchar *object_path,
+                                     const gchar *interface_name, const gchar *signal_name, GVariant *parameters,
+                                     gpointer user_data) {
+    (void)conn;
+    (void)sender_name;
+    (void)object_path;
+    (void)interface_name;
+    (void)signal_name;
+    struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)user_data;
+
+    guint32 node_id = 0;
+    g_variant_get(parameters, "(u)", &node_id);
+    s->pw_node_id = node_id;
+
+    if (start_pipewire_consumer(s, node_id)) {
+        signal_ready(s, true, NULL);
+    } else {
+        signal_ready(s, false, "Failed to connect PipeWire consumer for GNOME virtual monitor");
+    }
+}
+
+static void *gnome_thread_main(void *arg) {
+    struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)arg;
+    s->gctx = g_main_context_new();
+    g_main_context_push_thread_default(s->gctx);
+    s->gloop = g_main_loop_new(s->gctx, FALSE);
+
+    GError *gerr = NULL;
+    s->conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &gerr);
+    if (!s->conn) {
+        signal_ready(s, false, gerr ? gerr->message : "Failed to connect to session D-Bus");
+        if (gerr)
+            g_error_free(gerr);
+        goto cleanup;
+    }
+
+    // 1. CreateSession({})
+    GVariantBuilder empty_opts;
+    g_variant_builder_init(&empty_opts, G_VARIANT_TYPE("a{sv}"));
+    GVariant *sess_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast",
+                                                     "/org/gnome/Mutter/ScreenCast", "org.gnome.Mutter.ScreenCast",
+                                                     "CreateSession", g_variant_new("(a{sv})", &empty_opts),
+                                                     G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    if (!sess_res) {
+        signal_ready(s, false, gerr ? gerr->message : "Mutter ScreenCast CreateSession failed");
+        if (gerr)
+            g_error_free(gerr);
+        goto cleanup;
+    }
+    const gchar *sess_path = NULL;
+    g_variant_get(sess_res, "(&o)", &sess_path);
+    snprintf(s->session_path, sizeof(s->session_path), "%s", sess_path);
+    g_variant_unref(sess_res);
+
+    // 2. RecordVirtual({"cursor-mode": 1, "is-platform": false})
+    GVariantBuilder rec_opts;
+    g_variant_builder_init(&rec_opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(1));
+    g_variant_builder_add(&rec_opts, "{sv}", "is-platform", g_variant_new_boolean(FALSE));
+
+    GVariant *stream_res = g_dbus_connection_call_sync(
+        s->conn, "org.gnome.Mutter.ScreenCast", s->session_path, "org.gnome.Mutter.ScreenCast.Session", "RecordVirtual",
+        g_variant_new("(a{sv})", &rec_opts), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    if (!stream_res) {
+        signal_ready(s, false, gerr ? gerr->message : "Mutter RecordVirtual failed");
+        if (gerr)
+            g_error_free(gerr);
+        goto cleanup;
+    }
+    const gchar *strm_path = NULL;
+    g_variant_get(stream_res, "(&o)", &strm_path);
+    snprintf(s->stream_path, sizeof(s->stream_path), "%s", strm_path);
+    g_variant_unref(stream_res);
+
+    // 3. Subscribe to PipeWireStreamAdded before calling Start()
+    s->signal_sub_id = g_dbus_connection_signal_subscribe(
+        s->conn, "org.gnome.Mutter.ScreenCast", "org.gnome.Mutter.ScreenCast.Stream", "PipeWireStreamAdded",
+        s->stream_path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_pipewire_stream_added, s, NULL);
+
+    // 4. Start()
+    GVariant *start_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", s->session_path,
+                                                      "org.gnome.Mutter.ScreenCast.Session", "Start", NULL, NULL,
+                                                      G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &gerr);
+    if (!start_res) {
+        signal_ready(s, false, gerr ? gerr->message : "Mutter ScreenCast Start failed");
+        if (gerr)
+            g_error_free(gerr);
+        goto cleanup;
+    }
+    g_variant_unref(start_res);
+
+    // Keep GMainLoop running so PipeWireStreamAdded fires and session stays alive
+    g_main_loop_run(s->gloop);
+
+cleanup:
+    if (s->pw_loop) {
+        pw_thread_loop_stop(s->pw_loop);
+        if (s->pw_stream) {
+            pw_stream_destroy(s->pw_stream);
+            s->pw_stream = NULL;
+        }
+        pw_thread_loop_destroy(s->pw_loop);
+        s->pw_loop = NULL;
+    }
+    if (s->conn) {
+        if (s->signal_sub_id != 0) {
+            g_dbus_connection_signal_unsubscribe(s->conn, s->signal_sub_id);
+            s->signal_sub_id = 0;
+        }
+        if (s->session_path[0] != '\0') {
+            GVariant *stop_res = g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", s->session_path,
+                                                             "org.gnome.Mutter.ScreenCast.Session", "Stop", NULL, NULL,
+                                                             G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+            if (stop_res)
+                g_variant_unref(stop_res);
+        }
+        g_object_unref(s->conn);
+        s->conn = NULL;
+    }
+    if (s->gloop) {
+        g_main_loop_unref(s->gloop);
+        s->gloop = NULL;
+    }
+    if (s->gctx) {
+        g_main_context_pop_thread_default(s->gctx);
+        g_main_context_unref(s->gctx);
+        s->gctx = NULL;
+    }
+    free(s->rgba_buf);
+    s->rgba_buf = NULL;
+    s->rgba_cap = 0;
+    return NULL;
+}
+
+bool vmoni_gnome_virtual_available(void) {
+    GError *gerr = NULL;
+    GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &gerr);
+    if (!conn) {
+        if (gerr)
+            g_error_free(gerr);
+        return false;
+    }
+    GVariant *res =
+        g_dbus_connection_call_sync(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                    "NameHasOwner", g_variant_new("(s)", "org.gnome.Mutter.ScreenCast"),
+                                    G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, &gerr);
+    gboolean has_owner = FALSE;
+    if (res) {
+        g_variant_get(res, "(b)", &has_owner);
+        g_variant_unref(res);
+    }
+    if (gerr)
+        g_error_free(gerr);
+    g_object_unref(conn);
+    return has_owner != FALSE;
+}
+
+vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height, uint32_t refresh_hz,
+                                                vmoni_gnome_frame_cb on_frame, void *user_data,
+                                                uint32_t *out_pw_node_id, char *err_buf, size_t err_buf_len) {
+    struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)calloc(1, sizeof(*s));
+    if (!s) {
+        if (err_buf && err_buf_len > 0)
+            snprintf(err_buf, err_buf_len, "Out of memory");
+        return NULL;
+    }
+    s->req_width = width > 0 ? width : 1920u;
+    s->req_height = height > 0 ? height : 1080u;
+    s->req_hz = refresh_hz > 0 ? refresh_hz : 60u;
+    s->on_frame = on_frame;
+    s->user_data = user_data;
+
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_cond_init(&s->cv, NULL);
+
+    if (pthread_create(&s->thread, NULL, gnome_thread_main, s) != 0) {
+        if (err_buf && err_buf_len > 0)
+            snprintf(err_buf, err_buf_len, "pthread_create failed");
+        pthread_mutex_destroy(&s->mu);
+        pthread_cond_destroy(&s->cv);
+        free(s);
+        return NULL;
+    }
+    s->thread_started = true;
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 5;
+
+    pthread_mutex_lock(&s->mu);
+    while (!s->init_done) {
+        if (pthread_cond_timedwait(&s->cv, &s->mu, &ts) != 0) {
+            snprintf(s->init_error, sizeof(s->init_error), "Timed out waiting for GNOME Mutter PipeWireStreamAdded");
+            s->init_ok = false;
+            s->init_done = true;
+            break;
+        }
+    }
+    const bool ok = s->init_ok;
+    pthread_mutex_unlock(&s->mu);
+
+    if (!ok) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "%s", s->init_error);
+        }
+        vmoni_gnome_virtual_destroy(s);
+        return NULL;
+    }
+
+    if (out_pw_node_id) {
+        *out_pw_node_id = s->pw_node_id;
+    }
+    return s;
+}
+
+void vmoni_gnome_virtual_destroy(vmoni_gnome_virtual *s) {
+    if (!s) {
+        return;
+    }
+    if (s->gloop) {
+        g_main_loop_quit(s->gloop);
+    }
+    if (s->thread_started) {
+        pthread_join(s->thread, NULL);
+        s->thread_started = false;
+    }
+    pthread_mutex_destroy(&s->mu);
+    pthread_cond_destroy(&s->cv);
+    free(s);
+}
+
+#else
+
+bool vmoni_gnome_virtual_available(void) { return false; }
+
+vmoni_gnome_virtual *vmoni_gnome_virtual_create(uint32_t width, uint32_t height, uint32_t refresh_hz,
+                                                vmoni_gnome_frame_cb on_frame, void *user_data,
+                                                uint32_t *out_pw_node_id, char *err_buf, size_t err_buf_len) {
+    (void)width;
+    (void)height;
+    (void)refresh_hz;
+    (void)on_frame;
+    (void)user_data;
+    (void)out_pw_node_id;
+    if (err_buf && err_buf_len > 0) {
+        snprintf(err_buf, err_buf_len, "GNOME Mutter PipeWire support not compiled in");
+    }
+    return NULL;
+}
+
+void vmoni_gnome_virtual_destroy(vmoni_gnome_virtual *session) { (void)session; }
+
+#endif

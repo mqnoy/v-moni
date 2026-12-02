@@ -810,7 +810,7 @@ void AppUI::render_imgui_display_creator_section() {
         ImGui::Checkbox("Temporary Primary", &new_temp_primary_);
 
         static const char *kModeItems[] = {"Isolated App Display (wlroots + Interactive Viewer)",
-                                           "OS Extended Monitor (3rd Monitor via VKMS — All DE/WM)"};
+                                           "OS Extended Monitor (3rd Monitor — Auto: GNOME/Hyprland/Sway/VKMS)"};
         ImGui::Combo("Display Mode", &new_display_mode_, kModeItems, 2);
 
         if (new_display_mode_ == 0 && gpus_.size() > 1) {
