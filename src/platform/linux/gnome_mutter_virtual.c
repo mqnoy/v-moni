@@ -892,7 +892,7 @@ static void on_rd_call_done(GObject *source, GAsyncResult *res, gpointer user_da
 }
 
 void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *s, double abs_x, double abs_y) {
-    if (!s || !s->conn || s->rd_session_path[0] == '\0' || s->stream_mapping_id[0] == '\0') {
+    if (!s || !s->conn || s->rd_session_path[0] == '\0' || s->stream_path[0] == '\0') {
         return;
     }
     // Throttle pointer motion D-Bus RPCs to ~125 Hz (8 ms) so high-DPI mice don't flood Mutter.
@@ -903,8 +903,8 @@ void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *s, double abs_x, double ab
     s->last_move_ns = now;
     g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
                            "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerMotionAbsolute",
-                           g_variant_new("(sdd)", s->stream_mapping_id, abs_x, abs_y), NULL, G_DBUS_CALL_FLAGS_NONE, -1,
-                           NULL, on_rd_call_done, (gpointer) "NotifyPointerMotionAbsolute");
+                           g_variant_new("(sdd)", s->stream_path, abs_x, abs_y), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+                           on_rd_call_done, (gpointer) "NotifyPointerMotionAbsolute");
 }
 
 void vmoni_gnome_send_mouse_button(vmoni_gnome_virtual *s, uint32_t linux_button, bool pressed) {
