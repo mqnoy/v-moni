@@ -133,12 +133,13 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
         SPA_POD_Int(size), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(data_types));
 
-    // Request SPA_META_Cursor so Mutter delivers hardware cursor position & bitmap alongside DMA-BUF
-    const int32_t cursor_meta_min = (int32_t)sizeof(struct spa_meta_cursor);
+    // Request SPA_META_Cursor so Mutter delivers hardware cursor position & bitmap alongside DMA-BUF.
+    // Mutter advertises up to 384x384x4 (589872 bytes); max MUST be >= 384x384x4 or PipeWire drops it.
+    const int32_t cursor_meta_min = (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 4);
     const int32_t cursor_meta_def =
         (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 64 * 64 * 4);
     const int32_t cursor_meta_max =
-        (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 256 * 256 * 4);
+        (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 384 * 384 * 4);
     params[1] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
                                            SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size,
                                            SPA_POD_CHOICE_RANGE_Int(cursor_meta_def, cursor_meta_min, cursor_meta_max));
@@ -470,12 +471,12 @@ static void *gnome_thread_main(void *arg) {
     snprintf(s->session_path, sizeof(s->session_path), "%s", sess_path);
     g_variant_unref(sess_res);
 
-    // 2. RecordVirtual({"cursor-mode": 1 (EMBEDDED), "is-platform": true})
-    // cursor-mode=1 composites the cursor directly into the DMA-BUF frame whenever the
-    // pointer is on the virtual monitor (via physical edge or RemoteDesktop mapping-id).
+    // 2. RecordVirtual({"cursor-mode": 2 (METADATA), "is-platform": true})
+    // cursor-mode=2 sends SPA_META_Cursor (position + RGBA bitmap) alongside DMA-BUF frames,
+    // which ViewerWindow composites directly over the GPU texture.
     GVariantBuilder rec_opts;
     g_variant_builder_init(&rec_opts, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(1));
+    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(2));
     g_variant_builder_add(&rec_opts, "{sv}", "is-platform", g_variant_new_boolean(TRUE));
 
     GVariant *stream_res = g_dbus_connection_call_sync(
