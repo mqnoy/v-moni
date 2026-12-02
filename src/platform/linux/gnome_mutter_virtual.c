@@ -177,10 +177,15 @@ static void on_pw_process(void *userdata) {
         return;
     }
 
+    const uint32_t w = s->video_info.size.width;
+    const uint32_t h = s->video_info.size.height;
+
     struct spa_buffer *buf = b->buffer;
+    bool cursor_updated = false;
     bool cursor_bitmap_updated = false;
     struct spa_meta_cursor *mc = (struct spa_meta_cursor *)spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof(*mc));
     if (mc && spa_meta_cursor_is_valid(mc)) {
+        cursor_updated = true;
         s->cursor_x = mc->position.x;
         s->cursor_y = mc->position.y;
         s->cursor_hotspot_x = mc->hotspot.x;
@@ -217,6 +222,11 @@ static void on_pw_process(void *userdata) {
         } else {
             s->cursor_visible = (s->cursor_w > 0 && s->cursor_h > 0);
         }
+        // Only mark cursor visible when it is actually inside this virtual monitor's bounds
+        if (s->cursor_x < 0 || s->cursor_y < 0 || (w > 0 && s->cursor_x >= (int32_t)w) ||
+            (h > 0 && s->cursor_y >= (int32_t)h)) {
+            s->cursor_visible = false;
+        }
     }
 
     vmoni_gnome_cursor cur_info = {
@@ -235,11 +245,11 @@ static void on_pw_process(void *userdata) {
 
     bool delivered = false;
     bool was_dmabuf = false;
-    const uint32_t w = s->video_info.size.width;
-    const uint32_t h = s->video_info.size.height;
+    const bool has_valid_video = s->format_ready && w > 0 && h > 0 && buf->n_datas > 0 && buf->datas[0].chunk &&
+                                 buf->datas[0].chunk->size > 0 &&
+                                 !(buf->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED);
 
-    if (s->format_ready && w > 0 && h > 0 && buf->n_datas > 0 && buf->datas[0].chunk &&
-        !(buf->datas[0].chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) {
+    if (has_valid_video) {
         const uint32_t src_stride =
             (buf->datas[0].chunk->stride > 0) ? (uint32_t)buf->datas[0].chunk->stride : (w * 4u);
 
@@ -260,6 +270,11 @@ static void on_pw_process(void *userdata) {
             s->on_frame(s->user_data, src_base, w, h, src_stride, is_bgra, &cur_info);
             delivered = true;
         }
+    } else if (cursor_updated && s->format_ready && w > 0 && h > 0 && s->on_dmabuf) {
+        // Mutter sends cursor-only updates with chunk->size == 0 / SPA_CHUNK_FLAG_CORRUPTED
+        // when the pointer moves over a static desktop. Deliver fd = -1 so ViewerWindow updates
+        // the cursor position immediately without touching or flickering the video texture.
+        s->on_dmabuf(s->user_data, -1, w, h, 0, 0, 0, 0, &cur_info);
     }
 
     if (delivered) {

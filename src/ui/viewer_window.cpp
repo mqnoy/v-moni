@@ -558,31 +558,34 @@ void ViewerWindow::submit_frame(const CapturedFrame &frame) {
         return;
     }
 
-    stats_.frame_width = frame.width;
-    stats_.frame_height = frame.height;
-    stats_.last_handle_type = frame.handle_type;
+    const bool cursor_only = (frame.handle_type == GpuHandleType::None && frame.cpu_rgba.empty());
+    if (!cursor_only) {
+        stats_.frame_width = frame.width;
+        stats_.frame_height = frame.height;
+        stats_.last_handle_type = frame.handle_type;
 
-    bool uploaded = false;
-    if (frame.handle_type == GpuHandleType::VulkanDmaBuf || frame.handle_type == GpuHandleType::D3D11Texture ||
-        frame.handle_type == GpuHandleType::MetalTexture) {
-        uploaded = try_import_native_gpu_texture(frame);
-    }
+        bool uploaded = false;
+        if (frame.handle_type == GpuHandleType::VulkanDmaBuf || frame.handle_type == GpuHandleType::D3D11Texture ||
+            frame.handle_type == GpuHandleType::MetalTexture) {
+            uploaded = try_import_native_gpu_texture(frame);
+        }
 
-    if (!uploaded && !frame.cpu_rgba.empty()) {
-        if (ensure_streaming_texture(frame.width, frame.height, frame.is_bgra)) {
-            const uint32_t min_stride = frame.width * 4u;
-            const uint32_t src_stride = (frame.stride >= min_stride) ? frame.stride : min_stride;
-            const size_t required_bytes = static_cast<size_t>(src_stride) * frame.height;
-            if (frame.cpu_rgba.size() >= required_bytes) {
-                if (SDL_UpdateTexture(texture_, nullptr, frame.cpu_rgba.data(), static_cast<int>(src_stride))) {
-                    uploaded = true;
+        if (!uploaded && !frame.cpu_rgba.empty()) {
+            if (ensure_streaming_texture(frame.width, frame.height, frame.is_bgra)) {
+                const uint32_t min_stride = frame.width * 4u;
+                const uint32_t src_stride = (frame.stride >= min_stride) ? frame.stride : min_stride;
+                const size_t required_bytes = static_cast<size_t>(src_stride) * frame.height;
+                if (frame.cpu_rgba.size() >= required_bytes) {
+                    if (SDL_UpdateTexture(texture_, nullptr, frame.cpu_rgba.data(), static_cast<int>(src_stride))) {
+                        uploaded = true;
+                    }
                 }
             }
         }
-    }
 
-    if (uploaded) {
-        has_frame_ = true;
+        if (uploaded) {
+            has_frame_ = true;
+        }
     }
 
     // Update hardware cursor overlay from SPA_META_Cursor metadata (GNOME Mutter DMA-BUF)
@@ -613,6 +616,10 @@ void ViewerWindow::submit_frame(const CapturedFrame &frame) {
             SDL_UpdateTexture(cursor_texture_, nullptr, frame.cursor.pixels.data(),
                               static_cast<int>(frame.cursor.width * 4u));
         }
+    }
+
+    if (cursor_only) {
+        return;
     }
 
     // Update FPS & capture-to-submit latency metrics.

@@ -651,9 +651,39 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
             auto on_gnome_dmabuf = [](void *ud, int dmabuf_fd, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset,
                                       uint32_t drm_fourcc, uint64_t modifier, const vmoni_gnome_cursor *cur) {
                 auto *sess = static_cast<VirtualDisplaySession *>(ud);
-                if (!sess || dmabuf_fd < 0 || w == 0 || h == 0) {
+                if (!sess || w == 0 || h == 0) {
                     if (dmabuf_fd >= 0) {
                         ::close(dmabuf_fd);
+                    }
+                    return;
+                }
+                if (dmabuf_fd < 0) {
+                    // Cursor-only update (Mutter sent SPA_META_Cursor with empty video chunk).
+                    if (!cur) {
+                        return;
+                    }
+                    std::lock_guard<std::mutex> mlock(sess->mailbox_mutex);
+                    if (!sess->mailbox_frame.has_value()) {
+                        sess->mailbox_frame.emplace();
+                        auto &cf = *sess->mailbox_frame;
+                        cf.width = w;
+                        cf.height = h;
+                        cf.handle_type = GpuHandleType::None;
+                        cf.dma_buf_fd = -1;
+                        cf.timestamp_ns = steady_now_ns();
+                    }
+                    auto &frame = *sess->mailbox_frame;
+                    frame.cursor.visible = cur->visible;
+                    frame.cursor.x = cur->x;
+                    frame.cursor.y = cur->y;
+                    frame.cursor.hotspot_x = cur->hotspot_x;
+                    frame.cursor.hotspot_y = cur->hotspot_y;
+                    frame.cursor.width = cur->width;
+                    frame.cursor.height = cur->height;
+                    frame.cursor.is_bgra = cur->is_bgra;
+                    if (cur->bitmap_updated && cur->pixels && cur->pixels_size > 0) {
+                        frame.cursor.bitmap_updated = true;
+                        frame.cursor.pixels.assign(cur->pixels, cur->pixels + cur->pixels_size);
                     }
                     return;
                 }
