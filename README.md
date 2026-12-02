@@ -1,0 +1,54 @@
+# v-moni
+
+Cross-platform GPU-accelerated virtual monitor manager with an interactive viewer and per-display application launcher, built in **C++20 + CMake + SDL3 + Dear ImGui**.
+
+## Features
+
+- **Custom Virtual Monitors:** Create and dynamically resize virtual displays with custom resolutions, refresh rates (60–120+ Hz), and HiDPI scaling.
+- **Interactive GPU Viewer:** View and interact directly (mouse/keyboard + Pointer Lock for 3D/gaming) with a global Escape Hotkey (`Right Ctrl + Alt`).
+- **Per-Display App Launcher:** Launch specific applications directly onto a target virtual display, with optional *Temporary Primary* auto-revert.
+- **Pre-Flight Diagnostics & Crash Safety:** Startup checks per OS and automatic cleanup (`destroy_all_displays`) + *Emergency Reset All* button.
+- **Cross-Platform + NixOS First-Class Support:**
+  - **Linux & NixOS:** User-space nested Wayland compositor (`wlroots` + `Xwayland`), zero root/kernel modules required, DMA-BUF / RGBA mailbox capture, and `flake.nix`.
+  - **Windows 10/11:** `IddCx` Virtual Display Driver bridge (VDD/SudoVDA) + DXGI Desktop Duplication (D3D11) + `SendInput` + Win32 window placement.
+  - **macOS 12+:** Objective-C++ `CGVirtualDisplay` + `ScreenCaptureKit` (`IOSurface`/`MTLTexture`) + `CGEvent` + `AXUIElement`.
+
+## Quick Start
+
+### NixOS / Nix Flakes
+
+```bash
+# Enter development shell
+nix develop
+
+# Configure, build, and run tests
+cmake -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+
+# Run the application
+./build/vmoni
+
+# Or build declaratively via Nix
+nix build
+```
+
+### Windows (MSVC + vcpkg)
+
+```powershell
+cmake -B build -G "Visual Studio 17 2022" -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+### macOS (Xcode Clang + vcpkg)
+
+```bash
+cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+## Documentation
+
+See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, platform backend details, data flow, and Decision Log.

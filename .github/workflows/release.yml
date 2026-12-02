@@ -1,0 +1,282 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    name: Package Linux (Tarball + AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            pkg-config \
+            libwayland-dev \
+            wayland-protocols \
+            libdrm-dev \
+            libxkbcommon-dev \
+            libpixman-1-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxext-dev \
+            libxrandr-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxfixes-dev \
+            libxss-dev \
+            libxtst-dev \
+            libasound2-dev \
+            libpulse-dev \
+            libdbus-1-dev \
+            libudev-dev
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-linux-x64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-linux-x64-
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DVMONI_BUILD_TESTS=ON \
+            -DVMONI_BUILD_APP=ON
+          cmake --build build --config Release --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Package Linux Tarball & AppImage
+        run: |
+          mkdir -p dist/v-moni-linux-x86_64
+          cp build/vmoni dist/v-moni-linux-x86_64/vmoni
+          cp docs/DESIGN.md dist/v-moni-linux-x86_64/DESIGN.md
+          tar -C dist -czf dist/v-moni-linux-x86_64.tar.gz v-moni-linux-x86_64
+
+          # Build AppDir structure for AppImage
+          mkdir -p AppDir/usr/bin
+          cp build/vmoni AppDir/usr/bin/vmoni
+          cat > AppDir/AppRun <<'EOF'
+          #!/usr/bin/env sh
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          exec "${HERE}/usr/bin/vmoni" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          cat > AppDir/vmoni.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=v-moni
+          Comment=GPU-accelerated local virtual monitor with interactive viewer
+          Exec=vmoni
+          Icon=vmoni
+          Categories=Utility;System;
+          Terminal=false
+          EOF
+
+          cat > AppDir/vmoni.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+            <rect x="10" y="18" width="108" height="72" rx="10" fill="#1e293b" stroke="#38bdf8" stroke-width="6"/>
+            <rect x="48" y="96" width="32" height="10" rx="3" fill="#38bdf8"/>
+            <rect x="34" y="108" width="60" height="8" rx="4" fill="#64748b"/>
+          </svg>
+          EOF
+
+          curl -fsSL -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir dist/v-moni-linux-x86_64.AppImage
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/v-moni-linux-x86_64.tar.gz
+            dist/v-moni-linux-x86_64.AppImage
+
+  package-windows:
+    name: Package Windows (Zip + Installer)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-windows-x64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-windows-x64-
+
+      - name: Configure & Build
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVMONI_BUILD_TESTS=ON `
+            -DVMONI_BUILD_APP=ON
+          cmake --build build --config Release --parallel
+          ctest --test-dir build --build-config Release --output-on-failure
+
+      - name: Package Windows Zip & NSIS Installer
+        shell: pwsh
+        run: |
+          $stage = "dist/v-moni-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "build/Release/vmoni.exe" "$stage/"
+          Get-ChildItem "build/Release/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
+          Copy-Item "docs/DESIGN.md" "$stage/DESIGN.md"
+
+          @"
+          v-moni Windows Virtual Display Driver (IddCx VDD) Setup
+          =======================================================
+          v-moni uses an open-source IddCx Virtual Display Driver (e.g. SudoVDA or Virtual-Display-Driver)
+          to expose hardware-accelerated virtual displays to Windows 10/11.
+
+          1. Install a signed open-source IddCx VDD driver with Administrator privileges.
+          2. Launch vmoni.exe and verify the Pre-Flight Check panel shows VDD + D3D11/DXGI ready.
+          "@ | Set-Content -Encoding UTF8 "$stage/README-VDD.txt"
+
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/v-moni-windows-x86_64.zip" -Force
+
+          if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            @"
+            OutFile "dist\v-moni-windows-x86_64-setup.exe"
+            InstallDir "`$PROGRAMFILES64\v-moni"
+            RequestExecutionLevel admin
+            Page directory
+            Page instfiles
+            Section "Install"
+              SetOutPath "`$INSTDIR"
+              File /r "dist\v-moni-windows-x86_64\*.*"
+              CreateShortcut "`$SMPROGRAMS\v-moni.lnk" "`$INSTDIR\vmoni.exe"
+            SectionEnd
+            "@ | Set-Content -Encoding ASCII "installer.nsi"
+            makensis installer.nsi
+          }
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/v-moni-windows-x86_64.zip
+            dist/v-moni-windows-x86_64-setup.exe
+          if-no-files-found: warn
+
+  package-macos:
+    name: Package macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-macos-arm64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-macos-arm64-
+
+      - name: Configure & Build
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=arm64-osx \
+            -DVMONI_BUILD_TESTS=ON \
+            -DVMONI_BUILD_APP=ON
+          cmake --build build --config Release --parallel
+          ctest --test-dir build --output-on-failure
+
+      - name: Bundle v-moni.app and Create .dmg
+        run: |
+          APP_DIR="dmg_stage/v-moni.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" dist
+          cp build/vmoni "${APP_DIR}/Contents/MacOS/vmoni"
+          chmod +x "${APP_DIR}/Contents/MacOS/vmoni"
+
+          cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>v-moni</string>
+            <key>CFBundleDisplayName</key>
+            <string>v-moni</string>
+            <key>CFBundleIdentifier</key>
+            <string>dev.vmoni.app</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>vmoni</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.3</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSScreenCaptureUsageDescription</key>
+            <string>v-moni requires Screen Recording access to capture virtual displays with ScreenCaptureKit.</string>
+            <key>NSAccessibilityUsageDescription</key>
+            <string>v-moni requires Accessibility access to inject input events and position application windows onto virtual displays.</string>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP_DIR}"
+          ln -s /Applications dmg_stage/Applications
+          ARCH_NAME="$(uname -m)"
+          hdiutil create -volname "v-moni" -srcfolder dmg_stage -ov -format UDZO "dist/v-moni-macos-${ARCH_NAME}.dmg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/v-moni-macos-*.dmg
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [package-linux, package-windows, package-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

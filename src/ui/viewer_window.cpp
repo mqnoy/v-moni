@@ -1,0 +1,576 @@
+#include "ui/viewer_window.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace vmoni::ui {
+
+namespace {
+
+uint8_t map_sdl_mouse_button(uint8_t sdl_button) {
+    switch (sdl_button) {
+    case SDL_BUTTON_LEFT:
+        return 1;
+    case SDL_BUTTON_MIDDLE:
+        return 2;
+    case SDL_BUTTON_RIGHT:
+        return 3;
+    case SDL_BUTTON_X1:
+        return 4;
+    case SDL_BUTTON_X2:
+        return 5;
+    default:
+        return sdl_button;
+    }
+}
+
+const char *gpu_handle_type_name(GpuHandleType type) {
+    switch (type) {
+    case GpuHandleType::None:
+        return "None";
+    case GpuHandleType::CpuRGBA:
+        return "CpuRGBA";
+    case GpuHandleType::VulkanDmaBuf:
+        return "VulkanDmaBuf";
+    case GpuHandleType::D3D11Texture:
+        return "D3D11Texture";
+    case GpuHandleType::MetalTexture:
+        return "MetalTexture";
+    }
+    return "Unknown";
+}
+
+} // namespace
+
+ViewerWindow::ViewerWindow(DisplayInfo display_info, IInputInjector *input_injector)
+    : display_info_(std::move(display_info)), input_injector_(input_injector),
+      fps_window_start_(std::chrono::steady_clock::now()) {}
+
+ViewerWindow::~ViewerWindow() { close(); }
+
+bool ViewerWindow::init() {
+    if (open_) {
+        return true;
+    }
+
+    const uint32_t src_w = std::max<uint32_t>(display_info_.config.resolution.width, 320u);
+    const uint32_t src_h = std::max<uint32_t>(display_info_.config.resolution.height, 240u);
+
+    // Fit initial viewer window comfortably on a typical desktop while preserving aspect ratio.
+    int win_w = static_cast<int>(src_w);
+    int win_h = static_cast<int>(src_h);
+    constexpr int kMaxInitW = 1280;
+    constexpr int kMaxInitH = 720;
+    if (win_w > kMaxInitW || win_h > kMaxInitH) {
+        const double sx = static_cast<double>(kMaxInitW) / static_cast<double>(win_w);
+        const double sy = static_cast<double>(kMaxInitH) / static_cast<double>(win_h);
+        const double s = std::min(sx, sy);
+        win_w = std::max(320, static_cast<int>(std::round(win_w * s)));
+        win_h = std::max(240, static_cast<int>(std::round(win_h * s)));
+    }
+
+    const SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    window_ = SDL_CreateWindow("v-moni Viewer", win_w, win_h, flags);
+    if (!window_) {
+        return false;
+    }
+
+    renderer_ = SDL_CreateRenderer(window_, nullptr);
+    if (!renderer_) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+        return false;
+    }
+
+    // Mailbox / lowest-latency presentation (disable blocking VSync on viewer when possible).
+    SDL_SetRenderVSync(renderer_, 0);
+    SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+
+    window_id_ = SDL_GetWindowID(window_);
+    open_ = true;
+    fps_window_start_ = std::chrono::steady_clock::now();
+    fps_window_frames_ = 0;
+
+    update_window_title();
+    return true;
+}
+
+void ViewerWindow::close() {
+    if (pointer_lock_ && window_) {
+        SDL_SetWindowRelativeMouseMode(window_, false);
+        pointer_lock_ = false;
+    }
+    if (texture_) {
+        SDL_DestroyTexture(texture_);
+        texture_ = nullptr;
+    }
+    if (renderer_) {
+        SDL_DestroyRenderer(renderer_);
+        renderer_ = nullptr;
+    }
+    if (window_) {
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+    }
+    window_id_ = 0;
+    texture_width_ = 0;
+    texture_height_ = 0;
+    has_frame_ = false;
+    open_ = false;
+}
+
+void ViewerWindow::update_display_info(const DisplayInfo &info) {
+    display_info_ = info;
+    if (open_) {
+        update_window_title();
+    }
+}
+
+void ViewerWindow::set_pointer_lock(bool enabled) {
+    if (!open_ || !window_) {
+        pointer_lock_ = false;
+        return;
+    }
+    if (pointer_lock_ == enabled) {
+        return;
+    }
+    if (SDL_SetWindowRelativeMouseMode(window_, enabled)) {
+        pointer_lock_ = enabled;
+        update_window_title();
+    }
+}
+
+bool ViewerWindow::is_escape_hotkey(const SDL_KeyboardEvent &key_event) noexcept {
+    if (!key_event.down) {
+        return false;
+    }
+    const bool rctrl_held = (key_event.mod & SDL_KMOD_RCTRL) != 0 || key_event.scancode == SDL_SCANCODE_RCTRL;
+    const bool alt_held = (key_event.mod & SDL_KMOD_ALT) != 0 || key_event.scancode == SDL_SCANCODE_LALT ||
+                          key_event.scancode == SDL_SCANCODE_RALT;
+    return rctrl_held && alt_held;
+}
+
+bool ViewerWindow::handle_event(const SDL_Event &event) {
+    if (!open_) {
+        return false;
+    }
+
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        if (event.window.windowID == window_id_) {
+            close();
+            return true;
+        }
+        return false;
+
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        if (event.window.windowID == window_id_) {
+            if (pointer_lock_) {
+                set_pointer_lock(false);
+            }
+            return true;
+        }
+        return false;
+
+    case SDL_EVENT_WINDOW_RESIZED:
+        return event.window.windowID == window_id_;
+
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: {
+        if (event.key.windowID != window_id_) {
+            return false;
+        }
+
+        // Global Escape Hotkey (Right Ctrl + Alt) is ALWAYS intercepted at the SDL3 layer.
+        if (event.type == SDL_EVENT_KEY_DOWN && is_escape_hotkey(event.key)) {
+            if (pointer_lock_) {
+                set_pointer_lock(false);
+            }
+            return true;
+        }
+
+        if (input_injector_) {
+            KeyEvent key_ev{};
+            key_ev.scancode = static_cast<uint32_t>(event.key.scancode);
+            key_ev.keycode = static_cast<uint32_t>(event.key.key);
+            key_ev.modifiers = static_cast<uint16_t>(event.key.mod);
+            key_ev.pressed = (event.type == SDL_EVENT_KEY_DOWN);
+            (void)input_injector_->send_input(display_info_.config.id, key_ev);
+        }
+        return true;
+    }
+
+    case SDL_EVENT_MOUSE_MOTION: {
+        if (event.motion.windowID != window_id_) {
+            return false;
+        }
+        if (!input_injector_) {
+            return true;
+        }
+
+        MouseMoveEvent move_ev{};
+        if (pointer_lock_) {
+            move_ev.relative_mode = true;
+            move_ev.rel_dx = event.motion.xrel;
+            move_ev.rel_dy = event.motion.yrel;
+            move_ev.norm_x = last_norm_x_;
+            move_ev.norm_y = last_norm_y_;
+        } else {
+            float nx = last_norm_x_;
+            float ny = last_norm_y_;
+            if (map_window_point_to_normalized(event.motion.x, event.motion.y, nx, ny)) {
+                last_norm_x_ = nx;
+                last_norm_y_ = ny;
+            }
+            move_ev.relative_mode = false;
+            move_ev.norm_x = last_norm_x_;
+            move_ev.norm_y = last_norm_y_;
+            move_ev.rel_dx = event.motion.xrel;
+            move_ev.rel_dy = event.motion.yrel;
+        }
+        (void)input_injector_->send_input(display_info_.config.id, move_ev);
+        return true;
+    }
+
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        if (event.button.windowID != window_id_) {
+            return false;
+        }
+        if (!input_injector_) {
+            return true;
+        }
+
+        if (!pointer_lock_) {
+            float nx = last_norm_x_;
+            float ny = last_norm_y_;
+            if (map_window_point_to_normalized(event.button.x, event.button.y, nx, ny)) {
+                last_norm_x_ = nx;
+                last_norm_y_ = ny;
+            }
+        }
+
+        MouseButtonEvent btn_ev{};
+        btn_ev.button = map_sdl_mouse_button(event.button.button);
+        btn_ev.pressed = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        btn_ev.norm_x = last_norm_x_;
+        btn_ev.norm_y = last_norm_y_;
+        (void)input_injector_->send_input(display_info_.config.id, btn_ev);
+        return true;
+    }
+
+    case SDL_EVENT_MOUSE_WHEEL: {
+        if (event.wheel.windowID != window_id_) {
+            return false;
+        }
+        if (input_injector_) {
+            MouseWheelEvent wheel_ev{};
+            wheel_ev.dx = event.wheel.x;
+            wheel_ev.dy = event.wheel.y;
+            (void)input_injector_->send_input(display_info_.config.id, wheel_ev);
+        }
+        return true;
+    }
+
+    default:
+        return false;
+    }
+}
+
+bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height) {
+    if (!renderer_ || width == 0 || height == 0) {
+        return false;
+    }
+    if (texture_ && texture_width_ == width && texture_height_ == height) {
+        return true;
+    }
+    if (texture_) {
+        SDL_DestroyTexture(texture_);
+        texture_ = nullptr;
+    }
+
+    texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
+                                 static_cast<int>(width), static_cast<int>(height));
+    if (!texture_) {
+        texture_width_ = 0;
+        texture_height_ = 0;
+        return false;
+    }
+
+    SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
+    texture_width_ = width;
+    texture_height_ = height;
+    return true;
+}
+
+bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
+    if (!renderer_ || frame.width == 0 || frame.height == 0) {
+        return false;
+    }
+
+    // Hook for platform-native zero-copy GPU texture handles via SDL3 texture properties.
+    // Backends may supply a Vulkan/D3D11/Metal texture handle; if the active SDL_Renderer
+    // driver matches, SDL_CreateTextureWithProperties can wrap it without CPU copies.
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (props == 0) {
+        return false;
+    }
+
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, SDL_PIXELFORMAT_RGBA32);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STATIC);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(frame.width));
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(frame.height));
+
+    bool configured = false;
+    switch (frame.handle_type) {
+    case GpuHandleType::D3D11Texture:
+        if (frame.native_texture != nullptr) {
+            SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_D3D11_TEXTURE_POINTER, frame.native_texture);
+            configured = true;
+        }
+        break;
+    case GpuHandleType::MetalTexture:
+        if (frame.native_texture != nullptr) {
+            SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER, frame.native_texture);
+            configured = true;
+        }
+        break;
+    case GpuHandleType::VulkanDmaBuf:
+        // Vulkan DMA-BUF import requires VkImage / external memory interop on the Vulkan renderer.
+        // Record diagnostic note and allow fallback to cpu_rgba if provided.
+        last_native_hook_note_ = "Vulkan DMA-BUF fd=" + std::to_string(frame.dma_buf_fd);
+        break;
+    default:
+        break;
+    }
+
+    SDL_Texture *imported = nullptr;
+    if (configured) {
+        imported = SDL_CreateTextureWithProperties(renderer_, props);
+        if (imported) {
+            if (texture_) {
+                SDL_DestroyTexture(texture_);
+            }
+            texture_ = imported;
+            texture_width_ = frame.width;
+            texture_height_ = frame.height;
+            SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
+            last_native_hook_note_.clear();
+        } else {
+            last_native_hook_note_ = std::string("Native texture import fallback: ") + SDL_GetError();
+        }
+    }
+
+    SDL_DestroyProperties(props);
+    return imported != nullptr;
+}
+
+void ViewerWindow::submit_frame(const CapturedFrame &frame) {
+    if (!open_ || !renderer_ || frame.width == 0 || frame.height == 0) {
+        return;
+    }
+
+    stats_.frame_width = frame.width;
+    stats_.frame_height = frame.height;
+    stats_.last_handle_type = frame.handle_type;
+
+    bool uploaded = false;
+    if (frame.handle_type == GpuHandleType::VulkanDmaBuf || frame.handle_type == GpuHandleType::D3D11Texture ||
+        frame.handle_type == GpuHandleType::MetalTexture) {
+        uploaded = try_import_native_gpu_texture(frame);
+    }
+
+    if (!uploaded && !frame.cpu_rgba.empty()) {
+        if (ensure_streaming_texture(frame.width, frame.height)) {
+            const uint32_t min_stride = frame.width * 4u;
+            const uint32_t src_stride = (frame.stride >= min_stride) ? frame.stride : min_stride;
+            const size_t required_bytes = static_cast<size_t>(src_stride) * frame.height;
+            if (frame.cpu_rgba.size() >= required_bytes) {
+                if (SDL_UpdateTexture(texture_, nullptr, frame.cpu_rgba.data(), static_cast<int>(src_stride))) {
+                    uploaded = true;
+                }
+            }
+        }
+    }
+
+    if (uploaded) {
+        has_frame_ = true;
+    }
+
+    // Update FPS & capture-to-submit latency metrics.
+    stats_.total_frames++;
+    fps_window_frames_++;
+
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed_sec = std::chrono::duration<double>(now - fps_window_start_).count();
+    if (elapsed_sec >= 0.5) {
+        stats_.fps = static_cast<double>(fps_window_frames_) / elapsed_sec;
+        fps_window_start_ = now;
+        fps_window_frames_ = 0;
+    }
+
+    if (frame.timestamp_ns > 0) {
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        const int64_t delta_ns = now_ns - frame.timestamp_ns;
+        if (delta_ns >= 0 && delta_ns < 5'000'000'000LL) {
+            stats_.latency_ms = static_cast<double>(delta_ns) / 1'000'000.0;
+        }
+    }
+}
+
+SDL_FRect ViewerWindow::compute_viewport_rect() const {
+    int out_w = 0;
+    int out_h = 0;
+    if (renderer_) {
+        SDL_GetRenderOutputSize(renderer_, &out_w, &out_h);
+    }
+    if (out_w <= 0 || out_h <= 0) {
+        return SDL_FRect{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const float src_w = static_cast<float>(
+        texture_width_ > 0 ? texture_width_ : std::max<uint32_t>(display_info_.config.resolution.width, 1u));
+    const float src_h = static_cast<float>(
+        texture_height_ > 0 ? texture_height_ : std::max<uint32_t>(display_info_.config.resolution.height, 1u));
+
+    const float dst_w = static_cast<float>(out_w);
+    const float dst_h = static_cast<float>(out_h);
+    const float src_aspect = src_w / src_h;
+    const float dst_aspect = dst_w / dst_h;
+
+    SDL_FRect rect{};
+    if (dst_aspect > src_aspect) {
+        rect.h = dst_h;
+        rect.w = dst_h * src_aspect;
+        rect.x = (dst_w - rect.w) * 0.5f;
+        rect.y = 0.0f;
+    } else {
+        rect.w = dst_w;
+        rect.h = dst_w / src_aspect;
+        rect.x = 0.0f;
+        rect.y = (dst_h - rect.h) * 0.5f;
+    }
+    return rect;
+}
+
+bool ViewerWindow::map_window_point_to_normalized(float win_x, float win_y, float &norm_x, float &norm_y) const {
+    if (!window_ || !renderer_) {
+        return false;
+    }
+
+    int win_w = 0;
+    int win_h = 0;
+    int out_w = 0;
+    int out_h = 0;
+    SDL_GetWindowSize(window_, &win_w, &win_h);
+    SDL_GetRenderOutputSize(renderer_, &out_w, &out_h);
+    if (win_w <= 0 || win_h <= 0 || out_w <= 0 || out_h <= 0) {
+        return false;
+    }
+
+    // Convert logical window coordinates to renderer pixel coordinates (for HiDPI).
+    const float scale_x = static_cast<float>(out_w) / static_cast<float>(win_w);
+    const float scale_y = static_cast<float>(out_h) / static_cast<float>(win_h);
+    const float px = win_x * scale_x;
+    const float py = win_y * scale_y;
+
+    const SDL_FRect vp = compute_viewport_rect();
+    if (vp.w <= 0.0f || vp.h <= 0.0f) {
+        return false;
+    }
+
+    norm_x = std::clamp((px - vp.x) / vp.w, 0.0f, 1.0f);
+    norm_y = std::clamp((py - vp.y) / vp.h, 0.0f, 1.0f);
+    return true;
+}
+
+void ViewerWindow::update_window_title() {
+    if (!window_) {
+        return;
+    }
+    const auto &cfg = display_info_.config;
+    const std::string label = cfg.name.empty() ? cfg.id : cfg.name;
+    std::string title = "v-moni Viewer — " + label + " (" + std::to_string(cfg.resolution.width) + "x" +
+                        std::to_string(cfg.resolution.height) + "@" + std::to_string(cfg.resolution.refresh_hz) + "Hz)";
+    if (pointer_lock_) {
+        title += " [POINTER LOCKED — Right Ctrl+Alt to release]";
+    }
+    SDL_SetWindowTitle(window_, title.c_str());
+}
+
+void ViewerWindow::render_placeholder(const SDL_FRect &viewport) {
+    SDL_SetRenderDrawColor(renderer_, 24, 28, 38, 255);
+    SDL_RenderFillRect(renderer_, &viewport);
+
+    SDL_SetRenderDrawColor(renderer_, 70, 90, 130, 255);
+    SDL_RenderRect(renderer_, &viewport);
+
+    SDL_SetRenderDrawColor(renderer_, 210, 220, 240, 255);
+    const float cx = viewport.x + 24.0f;
+    const float cy = viewport.y + 32.0f;
+    const std::string header =
+        "Waiting for frames from virtual display: " +
+        (display_info_.config.name.empty() ? display_info_.config.id : display_info_.config.name);
+    SDL_RenderDebugText(renderer_, cx, cy, header.c_str());
+
+    char res_buf[128];
+    std::snprintf(res_buf, sizeof(res_buf), "Target: %ux%u @ %uHz (scale %.2fx) | Handle: %s",
+                  display_info_.config.resolution.width, display_info_.config.resolution.height,
+                  display_info_.config.resolution.refresh_hz, display_info_.config.resolution.scale,
+                  gpu_handle_type_name(stats_.last_handle_type));
+    SDL_RenderDebugText(renderer_, cx, cy + 18.0f, res_buf);
+
+    if (!last_native_hook_note_.empty()) {
+        SDL_SetRenderDrawColor(renderer_, 240, 190, 90, 255);
+        SDL_RenderDebugText(renderer_, cx, cy + 36.0f, last_native_hook_note_.c_str());
+    }
+}
+
+void ViewerWindow::render_overlay() {
+    const SDL_FRect box{10.0f, 10.0f, 430.0f, 54.0f};
+    SDL_SetRenderDrawColor(renderer_, 12, 16, 24, 200);
+    SDL_RenderFillRect(renderer_, &box);
+    SDL_SetRenderDrawColor(renderer_, 80, 140, 220, 220);
+    SDL_RenderRect(renderer_, &box);
+
+    char line1[160];
+    std::snprintf(line1, sizeof(line1), "%ux%u | %.1f FPS | %.2f ms | %s",
+                  stats_.frame_width > 0 ? stats_.frame_width : display_info_.config.resolution.width,
+                  stats_.frame_height > 0 ? stats_.frame_height : display_info_.config.resolution.height, stats_.fps,
+                  stats_.latency_ms, gpu_handle_type_name(stats_.last_handle_type));
+
+    const char *mode_line = pointer_lock_ ? "Mode: POINTER LOCK (Right Ctrl + Alt to release)"
+                                          : "Mode: Normal (Viewport Mapping) | Escape: Right Ctrl + Alt";
+
+    SDL_SetRenderDrawColor(renderer_, 235, 242, 255, 255);
+    SDL_RenderDebugText(renderer_, box.x + 10.0f, box.y + 12.0f, line1);
+    SDL_SetRenderDrawColor(renderer_, pointer_lock_ ? 255 : 165, pointer_lock_ ? 195 : 215, pointer_lock_ ? 95 : 175,
+                           255);
+    SDL_RenderDebugText(renderer_, box.x + 10.0f, box.y + 30.0f, mode_line);
+}
+
+void ViewerWindow::render() {
+    if (!open_ || !renderer_) {
+        return;
+    }
+
+    SDL_SetRenderDrawColor(renderer_, 10, 12, 16, 255);
+    SDL_RenderClear(renderer_);
+
+    const SDL_FRect viewport = compute_viewport_rect();
+    if (has_frame_ && texture_) {
+        SDL_RenderTexture(renderer_, texture_, nullptr, &viewport);
+    } else {
+        render_placeholder(viewport);
+    }
+
+    if (show_overlay_) {
+        render_overlay();
+    }
+
+    SDL_RenderPresent(renderer_);
+}
+
+} // namespace vmoni::ui

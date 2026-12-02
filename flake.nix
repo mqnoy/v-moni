@@ -16,11 +16,12 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        linuxBuildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [
+        linuxBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.wlroots
           pkgs.wayland
           pkgs.wayland-protocols
           pkgs.wayland-scanner
+          pkgs.libffi
           pkgs.libxkbcommon
           pkgs.pixman
           pkgs.libdrm
