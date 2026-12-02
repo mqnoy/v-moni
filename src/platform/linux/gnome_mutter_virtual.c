@@ -227,10 +227,10 @@ static void on_pw_process(void *userdata) {
         .hotspot_y = s->cursor_hotspot_y,
         .width = s->cursor_w,
         .height = s->cursor_h,
-        .bitmap_updated = cursor_bitmap_updated,
+        .bitmap_updated = cursor_bitmap_updated || (s->cursor_visible && s->cursor_pixels && s->cursor_pixels_size > 0),
         .is_bgra = s->cursor_is_bgra,
-        .pixels = cursor_bitmap_updated ? s->cursor_pixels : NULL,
-        .pixels_size = cursor_bitmap_updated ? s->cursor_pixels_size : 0,
+        .pixels = (s->cursor_visible && s->cursor_pixels && s->cursor_pixels_size > 0) ? s->cursor_pixels : NULL,
+        .pixels_size = (s->cursor_visible && s->cursor_pixels && s->cursor_pixels_size > 0) ? s->cursor_pixels_size : 0,
     };
 
     bool delivered = false;

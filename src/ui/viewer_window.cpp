@@ -591,7 +591,7 @@ void ViewerWindow::submit_frame(const CapturedFrame &frame) {
     cursor_y_ = frame.cursor.y;
     cursor_hotspot_x_ = frame.cursor.hotspot_x;
     cursor_hotspot_y_ = frame.cursor.hotspot_y;
-    if (frame.cursor.bitmap_updated && frame.cursor.width > 0 && frame.cursor.height > 0 &&
+    if ((frame.cursor.bitmap_updated || !cursor_texture_) && frame.cursor.width > 0 && frame.cursor.height > 0 &&
         frame.cursor.pixels.size() >= static_cast<size_t>(frame.cursor.width) * frame.cursor.height * 4u) {
         if (!cursor_texture_ || cursor_tex_w_ != frame.cursor.width || cursor_tex_h_ != frame.cursor.height ||
             cursor_tex_bgra_ != frame.cursor.is_bgra) {
