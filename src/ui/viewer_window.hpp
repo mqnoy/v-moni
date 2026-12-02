@@ -82,6 +82,7 @@ class ViewerWindow {
     bool texture_is_bgra_ = false;
     bool texture_is_dmabuf_ = false;
     uint32_t dmabuf_gl_tex_ = 0;
+    SDL_Texture *dmabuf_src_tex_ = nullptr;
     void *active_egl_display_ = nullptr;
     void *active_egl_image_ = nullptr;
     bool has_frame_ = false;

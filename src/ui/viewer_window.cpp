@@ -125,6 +125,10 @@ void ViewerWindow::close() {
         SDL_SetWindowRelativeMouseMode(window_, false);
         pointer_lock_ = false;
     }
+    if (dmabuf_src_tex_) {
+        SDL_DestroyTexture(dmabuf_src_tex_);
+        dmabuf_src_tex_ = nullptr;
+    }
     if (texture_) {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
@@ -328,6 +332,10 @@ bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height, boo
         texture_is_bgra_ == is_bgra) {
         return true;
     }
+    if (dmabuf_src_tex_) {
+        SDL_DestroyTexture(dmabuf_src_tex_);
+        dmabuf_src_tex_ = nullptr;
+    }
     if (texture_) {
         SDL_DestroyTexture(texture_);
         texture_ = nullptr;
@@ -442,8 +450,12 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
 
                 EGLImageKHR img = fn_create_img(egl_dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs);
                 if (img != EGL_NO_IMAGE_KHR) {
-                    if (!texture_is_dmabuf_ || dmabuf_gl_tex_ == 0 || texture_width_ != frame.width ||
-                        texture_height_ != frame.height) {
+                    if (!texture_is_dmabuf_ || dmabuf_gl_tex_ == 0 || !dmabuf_src_tex_ || !texture_ ||
+                        texture_width_ != frame.width || texture_height_ != frame.height) {
+                        if (dmabuf_src_tex_) {
+                            SDL_DestroyTexture(dmabuf_src_tex_);
+                            dmabuf_src_tex_ = nullptr;
+                        }
                         if (texture_) {
                             SDL_DestroyTexture(texture_);
                             texture_ = nullptr;
@@ -468,8 +480,12 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
                                               is_gles2 ? SDL_PROP_TEXTURE_CREATE_OPENGLES2_TEXTURE_NUMBER
                                                        : SDL_PROP_TEXTURE_CREATE_OPENGL_TEXTURE_NUMBER,
                                               static_cast<Sint64>(dmabuf_gl_tex_));
-                        texture_ = SDL_CreateTextureWithProperties(renderer_, props);
-                        if (texture_) {
+                        dmabuf_src_tex_ = SDL_CreateTextureWithProperties(renderer_, props);
+                        // Create an owned VRAM render target to snapshot each DMA-BUF frame
+                        // via GPU-to-GPU blit so Mutter overwriting its swapchain never flickers.
+                        texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
+                                                     static_cast<int>(frame.width), static_cast<int>(frame.height));
+                        if (dmabuf_src_tex_ && texture_) {
                             texture_width_ = frame.width;
                             texture_height_ = frame.height;
                             texture_is_dmabuf_ = true;
@@ -477,24 +493,22 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
                         }
                     }
 
-                    if (texture_ && dmabuf_gl_tex_ != 0) {
-                        glFinish();
+                    if (dmabuf_src_tex_ && texture_ && dmabuf_gl_tex_ != 0) {
                         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(dmabuf_gl_tex_));
                         fn_bind_tex(GL_TEXTURE_2D, img);
                         glBindTexture(GL_TEXTURE_2D, 0);
-                        glFlush();
-                        // Keep the newly bound EGLImage alive until the next frame replaces it
-                        // so SDL_RenderPresent never reads from a destroyed EGLImage.
-                        if (active_egl_image_ != nullptr && active_egl_display_ != nullptr) {
-                            fn_destroy_img(active_egl_display_, active_egl_image_);
-                        }
-                        active_egl_display_ = egl_dpy;
-                        active_egl_image_ = img;
+
+                        // GPU-to-GPU VRAM copy into ViewerWindow's owned render target
+                        SDL_SetRenderTarget(renderer_, texture_);
+                        SDL_RenderTexture(renderer_, dmabuf_src_tex_, nullptr, nullptr);
+                        SDL_SetRenderTarget(renderer_, nullptr);
+                        SDL_FlushRenderer(renderer_);
+                        glFinish();
+
                         dmabuf_ok = true;
                         last_native_hook_note_.clear();
-                    } else {
-                        fn_destroy_img(egl_dpy, img);
                     }
+                    fn_destroy_img(egl_dpy, img);
                 } else {
                     last_native_hook_note_ = "eglCreateImageKHR failed for DMA-BUF";
                 }
