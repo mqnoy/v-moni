@@ -199,15 +199,19 @@ PreflightCheck run_vkms_preflight() {
 Result<std::string> create_vkms_device(const std::string &device_name) {
     const std::string safe_name = sanitize_vkms_name(device_name);
 
-    std::error_code ec;
-    if (std::filesystem::exists(kVkmsConfigFsRoot, ec) && ::access(kVkmsConfigFsRoot, W_OK | X_OK) == 0) {
-        return create_vkms_direct(safe_name);
+    // Kernel ConfigFS creates default subdirs (planes/, crtcs/, encoders/, connectors/)
+    // owned by root:root (0755), so direct writes only work when effective UID is root.
+    if (::geteuid() == 0) {
+        std::error_code ec;
+        if (std::filesystem::exists(kVkmsConfigFsRoot, ec)) {
+            return create_vkms_direct(safe_name);
+        }
     }
 
     if (!has_pkexec()) {
         return Result<std::string>::err(
-            "VKMS ConfigFS (/sys/kernel/config/vkms) is not writable and pkexec is unavailable. "
-            "Enable `services.v-moni.enable = true;` on NixOS or run `sudo modprobe vkms`.");
+            "Creating VKMS ConfigFS sub-objects requires root privileges (pkexec not found). "
+            "Run with pkexec/polkit installed or run vmoni with elevated privileges.");
     }
 
     std::ostringstream sh;
@@ -224,9 +228,7 @@ Result<std::string> create_vkms_device(const std::string &device_name) {
        << "echo 1 > \"$D/enabled\"";
 
     if (run_shell_via_pkexec(sh.str()) != 0) {
-        return Result<std::string>::err(
-            "Privileged VKMS creation failed or was cancelled. "
-            "On NixOS, enable `services.v-moni.enable = true;` in configuration.nix for passwordless 3rd monitors.");
+        return Result<std::string>::err("Privileged VKMS creation failed or was cancelled.");
     }
     return Result<std::string>::ok(std::string(kVkmsConfigFsRoot) + "/" + safe_name);
 }
@@ -239,7 +241,7 @@ Result<void> destroy_vkms_device(const std::string &device_name) {
         return Result<void>::ok();
     }
 
-    if (::access(kVkmsConfigFsRoot, W_OK | X_OK) == 0) {
+    if (::geteuid() == 0) {
         return destroy_vkms_direct(safe_name);
     }
 
