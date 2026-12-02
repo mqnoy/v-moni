@@ -61,7 +61,7 @@ class ViewerWindow {
     [[nodiscard]] static bool is_escape_hotkey(const SDL_KeyboardEvent &key_event) noexcept;
 
   private:
-    bool ensure_streaming_texture(uint32_t width, uint32_t height);
+    bool ensure_streaming_texture(uint32_t width, uint32_t height, bool is_bgra);
     bool try_import_native_gpu_texture(const CapturedFrame &frame);
     [[nodiscard]] SDL_FRect compute_viewport_rect() const;
     bool map_window_point_to_normalized(float win_x, float win_y, float &norm_x, float &norm_y) const;
@@ -79,6 +79,7 @@ class ViewerWindow {
 
     uint32_t texture_width_ = 0;
     uint32_t texture_height_ = 0;
+    bool texture_is_bgra_ = false;
     bool has_frame_ = false;
     bool open_ = false;
     bool pointer_lock_ = false;

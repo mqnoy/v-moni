@@ -606,25 +606,30 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
 
         // 1. GNOME (Mutter): RecordVirtual + PipeWire (appears directly in GNOME Displays, zero root!)
         if (vmoni_gnome_virtual_available()) {
-            auto on_gnome_frame = [](void *ud, const uint8_t *rgba_data, uint32_t w, uint32_t h, uint32_t stride) {
+            auto on_gnome_frame = [](void *ud, const uint8_t *pixel_data, uint32_t w, uint32_t h, uint32_t stride,
+                                     bool is_bgra) {
                 auto *sess = static_cast<VirtualDisplaySession *>(ud);
-                if (!sess || !rgba_data || w == 0 || h == 0) {
+                if (!sess || !pixel_data || w == 0 || h == 0) {
                     return;
                 }
                 sess->has_client_windows.store(true, std::memory_order_release);
-                CapturedFrame frame;
+                const size_t bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
+
+                std::lock_guard<std::mutex> mlock(sess->mailbox_mutex);
+                if (!sess->mailbox_frame.has_value()) {
+                    sess->mailbox_frame.emplace();
+                }
+                auto &frame = *sess->mailbox_frame;
                 frame.width = w;
                 frame.height = h;
                 frame.stride = stride;
                 frame.timestamp_ns = steady_now_ns();
                 frame.handle_type = GpuHandleType::CpuRGBA;
                 frame.dma_buf_fd = -1;
-                const size_t bytes = static_cast<size_t>(stride) * static_cast<size_t>(h);
-                frame.cpu_rgba.assign(rgba_data, rgba_data + bytes);
-
-                std::lock_guard<std::mutex> mlock(sess->mailbox_mutex);
+                frame.is_bgra = is_bgra;
                 frame.frame_index = ++sess->frame_counter;
-                sess->mailbox_frame = std::move(frame);
+                frame.cpu_rgba.resize(bytes);
+                std::memcpy(frame.cpu_rgba.data(), pixel_data, bytes);
             };
 
             uint32_t pw_node_id = 0;

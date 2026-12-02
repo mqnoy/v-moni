@@ -10,8 +10,8 @@ extern "C" {
 
 typedef struct vmoni_gnome_virtual vmoni_gnome_virtual;
 
-typedef void (*vmoni_gnome_frame_cb)(void *user_data, const uint8_t *rgba_data, uint32_t width, uint32_t height,
-                                     uint32_t stride);
+typedef void (*vmoni_gnome_frame_cb)(void *user_data, const uint8_t *pixel_data, uint32_t width, uint32_t height,
+                                     uint32_t stride, bool is_bgra);
 
 /// Returns true if GNOME Mutter ScreenCast D-Bus service is reachable on the session bus.
 bool vmoni_gnome_virtual_available(void);

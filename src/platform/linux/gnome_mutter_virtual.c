@@ -37,6 +37,8 @@ struct vmoni_gnome_virtual {
     uint32_t pw_node_id;
 
     uint64_t last_move_ns;
+    uint64_t pw_fps_window_ns;
+    uint32_t pw_fps_frames;
 
     uint8_t *rgba_buf;
     size_t rgba_cap;
@@ -129,37 +131,25 @@ static void on_pw_process(void *userdata) {
         const uint32_t h = s->video_info.size.height;
         const uint32_t src_stride =
             (buf->datas[0].chunk->stride > 0) ? (uint32_t)buf->datas[0].chunk->stride : (w * 4u);
-        const uint32_t dst_stride = w * 4u;
-        const size_t needed = (size_t)dst_stride * (size_t)h;
+        if (w > 0 && h > 0 && buf->datas[0].chunk->size >= (uint32_t)((h - 1u) * src_stride + w * 4u)) {
+            const uint8_t *src_base = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
+            const bool is_bgra =
+                (s->video_info.format == SPA_VIDEO_FORMAT_BGRx || s->video_info.format == SPA_VIDEO_FORMAT_BGRA);
+            // Zero-swizzle, zero-intermediate-copy handoff directly to SDL3 GPU texture
+            s->on_frame(s->user_data, src_base, w, h, src_stride, is_bgra);
 
-        if (w > 0 && h > 0 && buf->datas[0].chunk->size >= (uint32_t)((h - 1u) * src_stride + dst_stride)) {
-            if (s->rgba_cap < needed) {
-                uint8_t *grown = (uint8_t *)realloc(s->rgba_buf, needed);
-                if (grown) {
-                    s->rgba_buf = grown;
-                    s->rgba_cap = needed;
-                }
-            }
-            if (s->rgba_buf && s->rgba_cap >= needed) {
-                const uint8_t *src_base = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
-                const bool swap_rb =
-                    (s->video_info.format == SPA_VIDEO_FORMAT_BGRx || s->video_info.format == SPA_VIDEO_FORMAT_BGRA);
-                for (uint32_t y = 0; y < h; ++y) {
-                    const uint8_t *src_row = src_base + (size_t)y * src_stride;
-                    uint8_t *dst_row = s->rgba_buf + (size_t)y * dst_stride;
-                    if (swap_rb) {
-                        const uint32_t *s32 = (const uint32_t *)src_row;
-                        uint32_t *d32 = (uint32_t *)dst_row;
-                        for (uint32_t x = 0; x < w; ++x) {
-                            const uint32_t p = s32[x];
-                            d32[x] =
-                                (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | ((p & 0x00FF0000u) >> 16) | 0xFF000000u;
-                        }
-                    } else {
-                        memcpy(dst_row, src_row, dst_stride);
-                    }
-                }
-                s->on_frame(s->user_data, s->rgba_buf, w, h, dst_stride);
+            ++s->pw_fps_frames;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (s->pw_fps_window_ns == 0) {
+                s->pw_fps_window_ns = now_ns;
+            } else if (now_ns - s->pw_fps_window_ns >= 2000000000ull) {
+                const double secs = (double)(now_ns - s->pw_fps_window_ns) / 1e9;
+                fprintf(stderr, "[vmoni-gnome] Mutter PipeWire rate: %.1f FPS (%ux%u %s)\n",
+                        (double)s->pw_fps_frames / secs, w, h, is_bgra ? "BGRX32" : "RGBA32");
+                s->pw_fps_frames = 0;
+                s->pw_fps_window_ns = now_ns;
             }
         }
     }

@@ -279,11 +279,11 @@ bool ViewerWindow::handle_event(const SDL_Event &event) {
     }
 }
 
-bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height) {
+bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height, bool is_bgra) {
     if (!renderer_ || width == 0 || height == 0) {
         return false;
     }
-    if (texture_ && texture_width_ == width && texture_height_ == height) {
+    if (texture_ && texture_width_ == width && texture_height_ == height && texture_is_bgra_ == is_bgra) {
         return true;
     }
     if (texture_) {
@@ -291,8 +291,8 @@ bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height) {
         texture_ = nullptr;
     }
 
-    texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
-                                 static_cast<int>(width), static_cast<int>(height));
+    texture_ = SDL_CreateTexture(renderer_, is_bgra ? SDL_PIXELFORMAT_BGRX32 : SDL_PIXELFORMAT_RGBA32,
+                                 SDL_TEXTUREACCESS_STREAMING, static_cast<int>(width), static_cast<int>(height));
     if (!texture_) {
         texture_width_ = 0;
         texture_height_ = 0;
@@ -302,6 +302,7 @@ bool ViewerWindow::ensure_streaming_texture(uint32_t width, uint32_t height) {
     SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
     texture_width_ = width;
     texture_height_ = height;
+    texture_is_bgra_ = is_bgra;
     return true;
 }
 
@@ -383,7 +384,7 @@ void ViewerWindow::submit_frame(const CapturedFrame &frame) {
     }
 
     if (!uploaded && !frame.cpu_rgba.empty()) {
-        if (ensure_streaming_texture(frame.width, frame.height)) {
+        if (ensure_streaming_texture(frame.width, frame.height, frame.is_bgra)) {
             const uint32_t min_stride = frame.width * 4u;
             const uint32_t src_stride = (frame.stride >= min_stride) ? frame.stride : min_stride;
             const size_t required_bytes = static_cast<size_t>(src_stride) * frame.height;

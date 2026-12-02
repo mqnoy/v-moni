@@ -73,6 +73,7 @@ struct CapturedFrame {
     GpuHandleType handle_type = GpuHandleType::None;
     void *native_texture = nullptr;
     int dma_buf_fd = -1;
+    bool is_bgra = false;
     std::vector<uint8_t> cpu_rgba;
 };
 
