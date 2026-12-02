@@ -1,4 +1,5 @@
 #include "platform/linux/linux_backend.hpp"
+#include "platform/linux/vkms_manager.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -290,8 +291,10 @@ struct VirtualDisplaySession {
     std::string wayland_socket;
     std::string wayland_socket_path;
     std::string xwayland_display;
+    std::string vkms_device_name;
     bool using_wayland_server = false;
     bool using_wlroots = false;
+    bool using_vkms = false;
 
     bool capture_active = false;
     uint64_t frame_counter = 0;
@@ -318,6 +321,11 @@ struct VirtualDisplaySession {
     vmoni_wlr_session *wlr_session = nullptr;
 
     void teardown_compositor() {
+        if (using_vkms && !vkms_device_name.empty()) {
+            (void)vkms::destroy_vkms_device(vkms_device_name);
+            using_vkms = false;
+            vkms_device_name.clear();
+        }
         if (wlr_session) {
             vmoni_wlr_destroy(wlr_session);
             wlr_session = nullptr;
@@ -529,6 +537,9 @@ std::vector<PreflightCheck> LinuxVirtualDisplay::run_preflight() {
         checks.push_back(std::move(cap_check));
     }
 
+    // 5. OS Extended Monitor (VKMS ConfigFS — works across all Linux DEs/WMs)
+    checks.push_back(vkms::run_vkms_preflight());
+
     return checks;
 }
 
@@ -550,6 +561,29 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
     auto session = std::make_shared<VirtualDisplaySession>();
     session->info.config = config;
     session->info.state = DisplayState::Starting;
+
+    if (config.mode == DisplayMode::ExtendedOS) {
+        const uint64_t seq = state_->socket_seq.fetch_add(1, std::memory_order_relaxed);
+        const std::string dev_name = sanitize_socket_component(config.id) + "_" + std::to_string(seq);
+        auto vkms_res = vkms::create_vkms_device(dev_name);
+        if (!vkms_res.is_ok()) {
+            return Result<DisplayInfo>::err(vkms_res.error());
+        }
+        session->using_vkms = true;
+        session->vkms_device_name = dev_name;
+        session->info.native_handle = vkms_res.value();
+        session->info.state = DisplayState::Running;
+        session->info.status_message = "OS Extended Monitor active via VKMS (" + vkms_res.value() +
+                                       ") — check your DE/WM Display Settings to position as 3rd monitor";
+
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->displays.find(config.id) != state_->displays.end()) {
+            session->teardown_compositor();
+            return Result<DisplayInfo>::err("Virtual display already exists: " + config.id);
+        }
+        state_->displays.emplace(config.id, session);
+        return Result<DisplayInfo>::ok(session->info);
+    }
 
     const uint64_t seq = state_->socket_seq.fetch_add(1, std::memory_order_relaxed);
     const std::string desired_socket =

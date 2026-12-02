@@ -115,7 +115,8 @@ class AppUI {
     int new_custom_refresh_hz_ = 90;
     float new_scale_ = 1.0f;
     bool new_temp_primary_ = false;
-    int new_gpu_idx_ = 0; // 0 = Auto, 1..N = gpus_[idx - 1]
+    int new_display_mode_ = 0; // 0 = Isolated App Display, 1 = OS Extended Monitor (VKMS)
+    int new_gpu_idx_ = 0;      // 0 = Auto, 1..N = gpus_[idx - 1]
     uint32_t display_counter_ = 1;
 
     // App launcher state

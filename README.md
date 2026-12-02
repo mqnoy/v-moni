@@ -33,6 +33,20 @@ ctest --test-dir build --output-on-failure
 nix build
 ```
 
+#### Enabling OS Extended 3rd Monitor (VKMS ConfigFS — All DEs/WMs) on NixOS
+
+Import `v-moni.nixosModules.default` in your NixOS flake configuration and add your user to the `video` group:
+
+```nix
+{
+  imports = [ v-moni.nixosModules.default ];
+  services.v-moni.enable = true;
+  users.users.<your-user>.extraGroups = [ "video" ];
+}
+```
+
+Then in `v-moni`, choose **Display Mode → OS Extended Monitor (3rd Monitor via VKMS — All DE/WM)** to hotplug a real OS-level 3rd display visible in any desktop environment (GNOME, KDE, Hyprland, Sway, XFCE, i3).
+
 ### Windows (MSVC + vcpkg)
 
 ```powershell

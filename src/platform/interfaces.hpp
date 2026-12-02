@@ -31,12 +31,18 @@ struct GpuDeviceInfo {
     bool is_discrete = false;
 };
 
+enum class DisplayMode {
+    IsolatedApp, // User-space nested compositor (wlroots + Interactive Viewer)
+    ExtendedOS   // OS-level extended monitor (VKMS ConfigFS on Linux, VDD on Win, CGVirtualDisplay on macOS)
+};
+
 struct DisplayConfig {
     DisplayId id;
     std::string name;
     Resolution resolution;
     bool temporary_primary = false;
     std::string preferred_gpu_id; // Empty = Auto
+    DisplayMode mode = DisplayMode::IsolatedApp;
 };
 
 enum class DisplayState { Stopped, Starting, Running, Error };

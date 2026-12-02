@@ -217,6 +217,7 @@ void AppUI::create_virtual_display() {
     cfg.resolution.refresh_hz = static_cast<uint32_t>(refresh_hz);
     cfg.resolution.scale = std::clamp(new_scale_, 0.5f, 4.0f);
     cfg.temporary_primary = new_temp_primary_;
+    cfg.mode = (new_display_mode_ == 1) ? DisplayMode::ExtendedOS : DisplayMode::IsolatedApp;
     if (new_gpu_idx_ > 0 && new_gpu_idx_ <= static_cast<int>(gpus_.size())) {
         cfg.preferred_gpu_id = gpus_[static_cast<size_t>(new_gpu_idx_ - 1)].id;
     }
@@ -808,7 +809,11 @@ void AppUI::render_imgui_display_creator_section() {
         ImGui::SameLine();
         ImGui::Checkbox("Temporary Primary", &new_temp_primary_);
 
-        if (gpus_.size() > 1) {
+        static const char *kModeItems[] = {"Isolated App Display (wlroots + Interactive Viewer)",
+                                           "OS Extended Monitor (3rd Monitor via VKMS — All DE/WM)"};
+        ImGui::Combo("Display Mode", &new_display_mode_, kModeItems, 2);
+
+        if (new_display_mode_ == 0 && gpus_.size() > 1) {
             const char *gpu_preview = (new_gpu_idx_ > 0 && new_gpu_idx_ <= static_cast<int>(gpus_.size()))
                                           ? gpus_[static_cast<size_t>(new_gpu_idx_ - 1)].name.c_str()
                                           : "Auto (Recommended - Mesa/GLAMOR)";
@@ -850,9 +855,11 @@ void AppUI::render_imgui_display_list_section() {
             ImGui::BeginChild(("card_" + id).c_str(), ImVec2(0.0f, 0.0f),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
 
-            ImGui::Text("%s (%s) — %ux%u @ %uHz (%.2fx) [%s]", d.config.name.c_str(), id.c_str(),
+            ImGui::Text("%s (%s) — %ux%u @ %uHz (%.2fx) [%s | %s]", d.config.name.c_str(), id.c_str(),
                         d.config.resolution.width, d.config.resolution.height, d.config.resolution.refresh_hz,
-                        d.config.resolution.scale, display_state_label(d.state));
+                        d.config.resolution.scale,
+                        d.config.mode == DisplayMode::ExtendedOS ? "Extended OS" : "Isolated",
+                        display_state_label(d.state));
             if (!d.native_handle.empty() || !d.status_message.empty()) {
                 ImGui::TextDisabled("Handle: %s | %s", d.native_handle.empty() ? "-" : d.native_handle.c_str(),
                                     d.status_message.c_str());

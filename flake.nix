@@ -12,7 +12,7 @@
       nixpkgs,
       flake-utils,
     }:
-    flake-utils.lib.eachDefaultSystem (
+    (flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -99,5 +99,41 @@
           '';
         };
       }
-    );
+    ))
+    // {
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.v-moni;
+        in
+        {
+          options.services.v-moni = {
+            enable = lib.mkEnableOption "v-moni OS Extended Virtual Monitor (VKMS ConfigFS, works on all DEs/WMs)";
+            group = lib.mkOption {
+              type = lib.types.str;
+              default = "video";
+              description = "Group allowed to create and destroy VKMS virtual monitors without sudo.";
+            };
+          };
+
+          config = lib.mkIf cfg.enable {
+            boot.kernelModules = [ "vkms" ];
+            systemd.services.vmoni-vkms-setup = {
+              description = "Grant v-moni group access to VKMS ConfigFS";
+              wantedBy = [ "multi-user.target" ];
+              after = [ "sys-kernel-config.mount" ];
+              serviceConfig = {
+                Type = "oneshot";
+                RemainAfterExit = true;
+                ExecStart = "${pkgs.bash}/bin/bash -c 'mkdir -p /sys/kernel/config/vkms && chgrp ${cfg.group} /sys/kernel/config/vkms && chmod 2775 /sys/kernel/config/vkms'";
+              };
+            };
+          };
+        };
+    };
 }
