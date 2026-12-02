@@ -36,6 +36,8 @@ struct vmoni_gnome_virtual {
     uint32_t req_hz;
     uint32_t pw_node_id;
 
+    uint64_t last_move_ns;
+
     uint8_t *rgba_buf;
     size_t rgba_cap;
 
@@ -88,7 +90,15 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
 
 static void on_pw_process(void *userdata) {
     struct vmoni_gnome_virtual *s = (struct vmoni_gnome_virtual *)userdata;
-    struct pw_buffer *b = pw_stream_dequeue_buffer(s->pw_stream);
+    // Drain older queued buffers so we always process only the latest frame (zero lag buildup).
+    struct pw_buffer *b = NULL;
+    struct pw_buffer *next = NULL;
+    while ((next = pw_stream_dequeue_buffer(s->pw_stream)) != NULL) {
+        if (b) {
+            pw_stream_queue_buffer(s->pw_stream, b);
+        }
+        b = next;
+    }
     if (!b) {
         return;
     }
@@ -119,11 +129,12 @@ static void on_pw_process(void *userdata) {
                     const uint8_t *src_row = src_base + (size_t)y * src_stride;
                     uint8_t *dst_row = s->rgba_buf + (size_t)y * dst_stride;
                     if (swap_rb) {
+                        const uint32_t *s32 = (const uint32_t *)src_row;
+                        uint32_t *d32 = (uint32_t *)dst_row;
                         for (uint32_t x = 0; x < w; ++x) {
-                            dst_row[x * 4 + 0] = src_row[x * 4 + 2];
-                            dst_row[x * 4 + 1] = src_row[x * 4 + 1];
-                            dst_row[x * 4 + 2] = src_row[x * 4 + 0];
-                            dst_row[x * 4 + 3] = 255;
+                            const uint32_t p = s32[x];
+                            d32[x] =
+                                (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16) | ((p & 0x00FF0000u) >> 16) | 0xFF000000u;
                         }
                     } else {
                         memcpy(dst_row, src_row, dst_stride);
@@ -176,8 +187,8 @@ static bool start_pipewire_consumer(struct vmoni_gnome_virtual *s, uint32_t node
     params[0] = spa_pod_builder_add_object(
         &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
         SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format,
-        SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_RGBx,
-                               SPA_VIDEO_FORMAT_RGBA),
+        SPA_POD_CHOICE_ENUM_Id(4, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_BGRx,
+                               SPA_VIDEO_FORMAT_BGRA),
         SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size_val), SPA_FORMAT_VIDEO_framerate,
         SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max), SPA_FORMAT_VIDEO_maxFramerate,
         SPA_POD_CHOICE_RANGE_Fraction(&fps_def, &fps_min, &fps_max));
@@ -650,10 +661,22 @@ static uint32_t gnome_sdl_scancode_to_evdev(uint32_t sc) {
     }
 }
 
+static uint64_t monotonic_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 void vmoni_gnome_send_mouse_move(vmoni_gnome_virtual *s, double abs_x, double abs_y) {
     if (!s || !s->conn || s->rd_session_path[0] == '\0' || s->stream_path[0] == '\0') {
         return;
     }
+    // Throttle pointer motion D-Bus RPCs to ~60 Hz (16 ms) so high-DPI mice don't flood Mutter.
+    const uint64_t now = monotonic_now_ns();
+    if (now - s->last_move_ns < 16000000ull) {
+        return;
+    }
+    s->last_move_ns = now;
     g_dbus_connection_call(s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path,
                            "org.gnome.Mutter.RemoteDesktop.Session", "NotifyPointerMotionAbsolute",
                            g_variant_new("(sdd)", s->stream_path, abs_x, abs_y), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
