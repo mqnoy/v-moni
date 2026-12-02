@@ -414,10 +414,46 @@ static void *gnome_thread_main(void *arg) {
         goto cleanup;
     }
 
-    // 1. CreateSession({}) directly on ScreenCast (without RemoteDesktop hijacking the local cursor;
-    // Monitor 3 is a native GNOME extended display so your physical mouse & keyboard work natively).
+    // 0. Create RemoteDesktop session linked to ScreenCast so clicks/keys/scroll in Viewer work on Monitor 3.
+    GError *rd_err = NULL;
+    GVariant *rd_res = g_dbus_connection_call_sync(
+        s->conn, "org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop", "org.gnome.Mutter.RemoteDesktop",
+        "CreateSession", NULL, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &rd_err);
+    if (!rd_res && rd_err) {
+        fprintf(stderr, "[vmoni-gnome] RemoteDesktop CreateSession failed: %s\n", rd_err->message);
+        g_error_free(rd_err);
+        rd_err = NULL;
+    }
+    if (rd_res) {
+        const gchar *rd_path = NULL;
+        g_variant_get(rd_res, "(&o)", &rd_path);
+        snprintf(s->rd_session_path, sizeof(s->rd_session_path), "%s", rd_path);
+        g_variant_unref(rd_res);
+
+        GVariant *prop_res = g_dbus_connection_call_sync(
+            s->conn, "org.gnome.Mutter.RemoteDesktop", s->rd_session_path, "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.gnome.Mutter.RemoteDesktop.Session", "SessionId"), G_VARIANT_TYPE("(v)"),
+            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+        if (prop_res) {
+            GVariant *inner = NULL;
+            g_variant_get(prop_res, "(v)", &inner);
+            if (inner) {
+                const gchar *sid = g_variant_get_string(inner, NULL);
+                if (sid) {
+                    snprintf(s->rd_session_id, sizeof(s->rd_session_id), "%s", sid);
+                }
+                g_variant_unref(inner);
+            }
+            g_variant_unref(prop_res);
+        }
+    }
+
+    // 1. CreateSession({ "remote-desktop-session-id": rd_session_id })
     GVariantBuilder sc_opts;
     g_variant_builder_init(&sc_opts, G_VARIANT_TYPE("a{sv}"));
+    if (s->rd_session_id[0] != '\0') {
+        g_variant_builder_add(&sc_opts, "{sv}", "remote-desktop-session-id", g_variant_new_string(s->rd_session_id));
+    }
     GVariant *sess_res =
         g_dbus_connection_call_sync(s->conn, "org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast",
                                     "org.gnome.Mutter.ScreenCast", "CreateSession", g_variant_new("(a{sv})", &sc_opts),
