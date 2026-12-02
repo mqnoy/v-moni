@@ -402,6 +402,10 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
     case GpuHandleType::VulkanDmaBuf: {
 #if defined(VMONI_HAS_EGL_DMABUF)
         if (frame.dma_buf_fd >= 0) {
+            // Force SDL3 to make ViewerWindow's OpenGL/EGL context current (a bare FlushRenderer
+            // is a no-op if no draw command is queued, leaving Manager's GL context current!).
+            SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+            SDL_RenderClear(renderer_);
             SDL_FlushRenderer(renderer_);
             EGLDisplay egl_dpy = eglGetCurrentDisplay();
             static auto fn_create_img =
@@ -474,9 +478,11 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
                     }
 
                     if (texture_ && dmabuf_gl_tex_ != 0) {
+                        glFinish();
                         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(dmabuf_gl_tex_));
                         fn_bind_tex(GL_TEXTURE_2D, img);
                         glBindTexture(GL_TEXTURE_2D, 0);
+                        glFlush();
                         // Keep the newly bound EGLImage alive until the next frame replaces it
                         // so SDL_RenderPresent never reads from a destroyed EGLImage.
                         if (active_egl_image_ != nullptr && active_egl_display_ != nullptr) {
