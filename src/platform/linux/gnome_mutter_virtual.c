@@ -14,6 +14,7 @@
 #include <linux/input-event-codes.h>
 #include <pipewire/pipewire.h>
 #include <pthread.h>
+#include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 #include <time.h>
@@ -34,6 +35,19 @@ struct vmoni_gnome_virtual {
     struct spa_video_info_raw video_info;
     bool format_ready;
     bool negotiated_dmabuf;
+
+    // Cursor metadata state (SPA_META_Cursor)
+    bool cursor_visible;
+    int32_t cursor_x;
+    int32_t cursor_y;
+    int32_t cursor_hotspot_x;
+    int32_t cursor_hotspot_y;
+    uint32_t cursor_w;
+    uint32_t cursor_h;
+    bool cursor_is_bgra;
+    uint8_t *cursor_pixels;
+    size_t cursor_pixels_cap;
+    size_t cursor_pixels_size;
 
     uint32_t req_width;
     uint32_t req_height;
@@ -109,7 +123,7 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
 
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    const struct spa_pod *params[1];
+    const struct spa_pod *params[2];
     const int32_t data_types = has_modifier ? ((1 << SPA_DATA_DmaBuf) | (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))
                                             : ((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
     params[0] = spa_pod_builder_add_object(
@@ -117,7 +131,18 @@ static void on_pw_param_changed(void *userdata, uint32_t id, const struct spa_po
         SPA_POD_CHOICE_RANGE_Int(8, 2, 16), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1), SPA_PARAM_BUFFERS_size,
         SPA_POD_Int(size), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride), SPA_PARAM_BUFFERS_align, SPA_POD_Int(16),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(data_types));
-    pw_stream_update_params(s->pw_stream, params, 1);
+
+    // Request SPA_META_Cursor so Mutter delivers hardware cursor position & bitmap alongside DMA-BUF
+    const int32_t cursor_meta_min = (int32_t)sizeof(struct spa_meta_cursor);
+    const int32_t cursor_meta_def =
+        (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 64 * 64 * 4);
+    const int32_t cursor_meta_max =
+        (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 256 * 256 * 4);
+    params[1] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type,
+                                           SPA_POD_Id(SPA_META_Cursor), SPA_PARAM_META_size,
+                                           SPA_POD_CHOICE_RANGE_Int(cursor_meta_def, cursor_meta_min, cursor_meta_max));
+
+    pw_stream_update_params(s->pw_stream, params, 2);
 }
 
 static uint32_t spa_format_to_drm_fourcc(enum spa_video_format fmt) {
@@ -151,6 +176,61 @@ static void on_pw_process(void *userdata) {
     }
 
     struct spa_buffer *buf = b->buffer;
+    bool cursor_bitmap_updated = false;
+    struct spa_meta_cursor *mc = (struct spa_meta_cursor *)spa_buffer_find_meta_data(buf, SPA_META_Cursor, sizeof(*mc));
+    if (mc && spa_meta_cursor_is_valid(mc)) {
+        s->cursor_x = mc->position.x;
+        s->cursor_y = mc->position.y;
+        s->cursor_hotspot_x = mc->hotspot.x;
+        s->cursor_hotspot_y = mc->hotspot.y;
+        if (mc->bitmap_offset >= sizeof(*mc)) {
+            struct spa_meta_bitmap *mb = SPA_PTROFF(mc, mc->bitmap_offset, struct spa_meta_bitmap);
+            if (mb && mb->size.width > 0 && mb->size.height > 0 && mb->offset >= sizeof(*mb)) {
+                const uint32_t cw = mb->size.width;
+                const uint32_t ch = mb->size.height;
+                const uint32_t cstride = mb->stride > 0 ? (uint32_t)mb->stride : (cw * 4u);
+                const size_t cbytes = (size_t)cw * (size_t)ch * 4u;
+                if (s->cursor_pixels_cap < cbytes) {
+                    uint8_t *grown = (uint8_t *)realloc(s->cursor_pixels, cbytes);
+                    if (grown) {
+                        s->cursor_pixels = grown;
+                        s->cursor_pixels_cap = cbytes;
+                    }
+                }
+                if (s->cursor_pixels && s->cursor_pixels_cap >= cbytes) {
+                    const uint8_t *src = SPA_PTROFF(mb, mb->offset, const uint8_t);
+                    for (uint32_t row = 0; row < ch; ++row) {
+                        memcpy(s->cursor_pixels + (size_t)row * cw * 4u, src + (size_t)row * cstride, (size_t)cw * 4u);
+                    }
+                    s->cursor_w = cw;
+                    s->cursor_h = ch;
+                    s->cursor_pixels_size = cbytes;
+                    s->cursor_is_bgra = (mb->format == SPA_VIDEO_FORMAT_BGRA || mb->format == SPA_VIDEO_FORMAT_BGRx);
+                    s->cursor_visible = true;
+                    cursor_bitmap_updated = true;
+                }
+            } else {
+                s->cursor_visible = false;
+            }
+        } else {
+            s->cursor_visible = (s->cursor_w > 0 && s->cursor_h > 0);
+        }
+    }
+
+    vmoni_gnome_cursor cur_info = {
+        .visible = s->cursor_visible,
+        .x = s->cursor_x,
+        .y = s->cursor_y,
+        .hotspot_x = s->cursor_hotspot_x,
+        .hotspot_y = s->cursor_hotspot_y,
+        .width = s->cursor_w,
+        .height = s->cursor_h,
+        .bitmap_updated = cursor_bitmap_updated,
+        .is_bgra = s->cursor_is_bgra,
+        .pixels = cursor_bitmap_updated ? s->cursor_pixels : NULL,
+        .pixels_size = cursor_bitmap_updated ? s->cursor_pixels_size : 0,
+    };
+
     bool delivered = false;
     bool was_dmabuf = false;
     const uint32_t w = s->video_info.size.width;
@@ -167,7 +247,7 @@ static void on_pw_process(void *userdata) {
             if (dup_fd >= 0) {
                 const uint32_t fourcc = spa_format_to_drm_fourcc(s->video_info.format);
                 s->on_dmabuf(s->user_data, dup_fd, w, h, src_stride, buf->datas[0].chunk->offset, fourcc,
-                             s->video_info.modifier);
+                             s->video_info.modifier, &cur_info);
                 delivered = true;
                 was_dmabuf = true;
             }
@@ -176,7 +256,7 @@ static void on_pw_process(void *userdata) {
             const uint8_t *src_base = (const uint8_t *)buf->datas[0].data + buf->datas[0].chunk->offset;
             const bool is_bgra =
                 (s->video_info.format == SPA_VIDEO_FORMAT_BGRx || s->video_info.format == SPA_VIDEO_FORMAT_BGRA);
-            s->on_frame(s->user_data, src_base, w, h, src_stride, is_bgra);
+            s->on_frame(s->user_data, src_base, w, h, src_stride, is_bgra, &cur_info);
             delivered = true;
         }
     }
@@ -354,11 +434,12 @@ static void *gnome_thread_main(void *arg) {
     snprintf(s->session_path, sizeof(s->session_path), "%s", sess_path);
     g_variant_unref(sess_res);
 
-    // 2. RecordVirtual({"cursor-mode": 1, "is-platform": true})
-    // is-platform=TRUE exposes the virtual monitor in GNOME Settings -> Displays as a real 3rd monitor.
+    // 2. RecordVirtual({"cursor-mode": 2 (METADATA), "is-platform": true})
+    // cursor-mode=2 sends SPA_META_Cursor (position + RGBA bitmap) alongside DMA-BUF frames,
+    // which works reliably even when hardware cursor planes are not composited into DMA-BUF.
     GVariantBuilder rec_opts;
     g_variant_builder_init(&rec_opts, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(1));
+    g_variant_builder_add(&rec_opts, "{sv}", "cursor-mode", g_variant_new_uint32(2));
     g_variant_builder_add(&rec_opts, "{sv}", "is-platform", g_variant_new_boolean(TRUE));
 
     GVariant *stream_res = g_dbus_connection_call_sync(
@@ -449,6 +530,10 @@ cleanup:
     free(s->rgba_buf);
     s->rgba_buf = NULL;
     s->rgba_cap = 0;
+    free(s->cursor_pixels);
+    s->cursor_pixels = NULL;
+    s->cursor_pixels_cap = 0;
+    s->cursor_pixels_size = 0;
     return NULL;
 }
 

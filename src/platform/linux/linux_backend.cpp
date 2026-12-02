@@ -607,7 +607,7 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
         // 1. GNOME (Mutter): RecordVirtual + PipeWire (appears directly in GNOME Displays, zero root!)
         if (vmoni_gnome_virtual_available()) {
             auto on_gnome_frame = [](void *ud, const uint8_t *pixel_data, uint32_t w, uint32_t h, uint32_t stride,
-                                     bool is_bgra) {
+                                     bool is_bgra, const vmoni_gnome_cursor *cur) {
                 auto *sess = static_cast<VirtualDisplaySession *>(ud);
                 if (!sess || !pixel_data || w == 0 || h == 0) {
                     return;
@@ -630,10 +630,27 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
                 frame.frame_index = ++sess->frame_counter;
                 frame.cpu_rgba.resize(bytes);
                 std::memcpy(frame.cpu_rgba.data(), pixel_data, bytes);
+                if (cur) {
+                    frame.cursor.visible = cur->visible;
+                    frame.cursor.x = cur->x;
+                    frame.cursor.y = cur->y;
+                    frame.cursor.hotspot_x = cur->hotspot_x;
+                    frame.cursor.hotspot_y = cur->hotspot_y;
+                    frame.cursor.width = cur->width;
+                    frame.cursor.height = cur->height;
+                    frame.cursor.is_bgra = cur->is_bgra;
+                    if (cur->bitmap_updated && cur->pixels && cur->pixels_size > 0) {
+                        frame.cursor.bitmap_updated = true;
+                        frame.cursor.pixels.assign(cur->pixels, cur->pixels + cur->pixels_size);
+                    } else {
+                        frame.cursor.bitmap_updated = false;
+                        frame.cursor.pixels.clear();
+                    }
+                }
             };
 
             auto on_gnome_dmabuf = [](void *ud, int dmabuf_fd, uint32_t w, uint32_t h, uint32_t stride, uint32_t offset,
-                                      uint32_t drm_fourcc, uint64_t modifier) {
+                                      uint32_t drm_fourcc, uint64_t modifier, const vmoni_gnome_cursor *cur) {
                 auto *sess = static_cast<VirtualDisplaySession *>(ud);
                 if (!sess || dmabuf_fd < 0 || w == 0 || h == 0) {
                     if (dmabuf_fd >= 0) {
@@ -662,6 +679,23 @@ Result<DisplayInfo> LinuxVirtualDisplay::create_display(const DisplayConfig &con
                 frame.is_bgra = false;
                 frame.cpu_rgba.clear();
                 frame.frame_index = ++sess->frame_counter;
+                if (cur) {
+                    frame.cursor.visible = cur->visible;
+                    frame.cursor.x = cur->x;
+                    frame.cursor.y = cur->y;
+                    frame.cursor.hotspot_x = cur->hotspot_x;
+                    frame.cursor.hotspot_y = cur->hotspot_y;
+                    frame.cursor.width = cur->width;
+                    frame.cursor.height = cur->height;
+                    frame.cursor.is_bgra = cur->is_bgra;
+                    if (cur->bitmap_updated && cur->pixels && cur->pixels_size > 0) {
+                        frame.cursor.bitmap_updated = true;
+                        frame.cursor.pixels.assign(cur->pixels, cur->pixels + cur->pixels_size);
+                    } else {
+                        frame.cursor.bitmap_updated = false;
+                        frame.cursor.pixels.clear();
+                    }
+                }
             };
 
             uint32_t pw_node_id = 0;

@@ -64,6 +64,19 @@ struct PreflightCheck {
 
 enum class GpuHandleType { None, CpuRGBA, VulkanDmaBuf, D3D11Texture, MetalTexture };
 
+struct CursorOverlay {
+    bool visible = false;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t hotspot_x = 0;
+    int32_t hotspot_y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool bitmap_updated = false;
+    bool is_bgra = false;
+    std::vector<uint8_t> pixels;
+};
+
 struct CapturedFrame {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -78,6 +91,7 @@ struct CapturedFrame {
     uint64_t dma_buf_modifier = 0x00ffffffffffffffULL; // DRM_FORMAT_MOD_INVALID
     bool is_bgra = false;
     std::vector<uint8_t> cpu_rgba;
+    CursorOverlay cursor;
 };
 
 struct MouseMoveEvent {

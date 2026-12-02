@@ -83,6 +83,15 @@ class ViewerWindow {
     bool texture_is_dmabuf_ = false;
     uint32_t dmabuf_gl_tex_ = 0;
     SDL_Texture *dmabuf_src_tex_ = nullptr;
+    SDL_Texture *cursor_texture_ = nullptr;
+    uint32_t cursor_tex_w_ = 0;
+    uint32_t cursor_tex_h_ = 0;
+    bool cursor_tex_bgra_ = false;
+    bool cursor_visible_ = false;
+    int32_t cursor_x_ = 0;
+    int32_t cursor_y_ = 0;
+    int32_t cursor_hotspot_x_ = 0;
+    int32_t cursor_hotspot_y_ = 0;
     void *active_egl_display_ = nullptr;
     void *active_egl_image_ = nullptr;
     bool has_frame_ = false;

@@ -106,9 +106,9 @@ bool ViewerWindow::init() {
         return false;
     }
 
-    // Enable VSync on the foreground Viewer window for tear-free / flicker-free 60+ FPS.
-    // (Manager window stays VSync=0 so Wayland occlusion never stalls the main loop.)
-    SDL_SetRenderVSync(renderer_, 1);
+    // Wayland compositors already present tear-free per wl_surface commit; disabling blocking VSync
+    // avoids 60 -> 30 FPS halving when two windows share the main loop.
+    SDL_SetRenderVSync(renderer_, 0);
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
 
     window_id_ = SDL_GetWindowID(window_);
@@ -125,6 +125,13 @@ void ViewerWindow::close() {
         SDL_SetWindowRelativeMouseMode(window_, false);
         pointer_lock_ = false;
     }
+    if (cursor_texture_) {
+        SDL_DestroyTexture(cursor_texture_);
+        cursor_texture_ = nullptr;
+    }
+    cursor_tex_w_ = 0;
+    cursor_tex_h_ = 0;
+    cursor_visible_ = false;
     if (dmabuf_src_tex_) {
         SDL_DestroyTexture(dmabuf_src_tex_);
         dmabuf_src_tex_ = nullptr;
@@ -503,7 +510,7 @@ bool ViewerWindow::try_import_native_gpu_texture(const CapturedFrame &frame) {
                         SDL_RenderTexture(renderer_, dmabuf_src_tex_, nullptr, nullptr);
                         SDL_SetRenderTarget(renderer_, nullptr);
                         SDL_FlushRenderer(renderer_);
-                        glFinish();
+                        glFlush();
 
                         dmabuf_ok = true;
                         last_native_hook_note_.clear();
@@ -576,6 +583,36 @@ void ViewerWindow::submit_frame(const CapturedFrame &frame) {
 
     if (uploaded) {
         has_frame_ = true;
+    }
+
+    // Update hardware cursor overlay from SPA_META_Cursor metadata (GNOME Mutter DMA-BUF)
+    cursor_visible_ = frame.cursor.visible;
+    cursor_x_ = frame.cursor.x;
+    cursor_y_ = frame.cursor.y;
+    cursor_hotspot_x_ = frame.cursor.hotspot_x;
+    cursor_hotspot_y_ = frame.cursor.hotspot_y;
+    if (frame.cursor.bitmap_updated && frame.cursor.width > 0 && frame.cursor.height > 0 &&
+        frame.cursor.pixels.size() >= static_cast<size_t>(frame.cursor.width) * frame.cursor.height * 4u) {
+        if (!cursor_texture_ || cursor_tex_w_ != frame.cursor.width || cursor_tex_h_ != frame.cursor.height ||
+            cursor_tex_bgra_ != frame.cursor.is_bgra) {
+            if (cursor_texture_) {
+                SDL_DestroyTexture(cursor_texture_);
+            }
+            cursor_texture_ =
+                SDL_CreateTexture(renderer_, frame.cursor.is_bgra ? SDL_PIXELFORMAT_BGRA32 : SDL_PIXELFORMAT_RGBA32,
+                                  SDL_TEXTUREACCESS_STREAMING, static_cast<int>(frame.cursor.width),
+                                  static_cast<int>(frame.cursor.height));
+            if (cursor_texture_) {
+                SDL_SetTextureBlendMode(cursor_texture_, SDL_BLENDMODE_BLEND);
+                cursor_tex_w_ = frame.cursor.width;
+                cursor_tex_h_ = frame.cursor.height;
+                cursor_tex_bgra_ = frame.cursor.is_bgra;
+            }
+        }
+        if (cursor_texture_) {
+            SDL_UpdateTexture(cursor_texture_, nullptr, frame.cursor.pixels.data(),
+                              static_cast<int>(frame.cursor.width * 4u));
+        }
     }
 
     // Update FPS & capture-to-submit latency metrics.
@@ -741,6 +778,29 @@ void ViewerWindow::render() {
     const SDL_FRect viewport = compute_viewport_rect();
     if (has_frame_ && texture_) {
         SDL_RenderTexture(renderer_, texture_, nullptr, &viewport);
+
+        // Composite hardware cursor bitmap from SPA_META_Cursor on top of the DMA-BUF frame
+        if (cursor_visible_ && texture_width_ > 0 && texture_height_ > 0) {
+            const float sx = viewport.w / static_cast<float>(texture_width_);
+            const float sy = viewport.h / static_cast<float>(texture_height_);
+            if (cursor_texture_ && cursor_tex_w_ > 0 && cursor_tex_h_ > 0) {
+                const SDL_FRect dst{
+                    viewport.x + static_cast<float>(cursor_x_ - cursor_hotspot_x_) * sx,
+                    viewport.y + static_cast<float>(cursor_y_ - cursor_hotspot_y_) * sy,
+                    static_cast<float>(cursor_tex_w_) * sx,
+                    static_cast<float>(cursor_tex_h_) * sy,
+                };
+                SDL_RenderTexture(renderer_, cursor_texture_, nullptr, &dst);
+            } else {
+                const float cx = viewport.x + static_cast<float>(cursor_x_) * sx;
+                const float cy = viewport.y + static_cast<float>(cursor_y_) * sy;
+                SDL_SetRenderDrawColor(renderer_, 255, 255, 255, 255);
+                const SDL_FRect hbar{cx - 6.0f, cy - 1.0f, 13.0f, 2.0f};
+                const SDL_FRect vbar{cx - 1.0f, cy - 6.0f, 2.0f, 13.0f};
+                SDL_RenderFillRect(renderer_, &hbar);
+                SDL_RenderFillRect(renderer_, &vbar);
+            }
+        }
     } else {
         render_placeholder(viewport);
     }
