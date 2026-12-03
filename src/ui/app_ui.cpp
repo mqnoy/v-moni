@@ -62,6 +62,14 @@ bool AppUI::init() {
         return false;
     }
 
+    if (SDL_Surface *icon = SDL_LoadBMP("assets/v-moni.bmp")) {
+        SDL_SetWindowIcon(window_, icon);
+        SDL_DestroySurface(icon);
+    } else if (SDL_Surface *icon_parent = SDL_LoadBMP("../assets/v-moni.bmp")) {
+        SDL_SetWindowIcon(window_, icon_parent);
+        SDL_DestroySurface(icon_parent);
+    }
+
     renderer_ = SDL_CreateRenderer(window_, nullptr);
     if (!renderer_) {
         SDL_DestroyWindow(window_);

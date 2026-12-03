@@ -1,6 +1,16 @@
-# v-moni
+<p align="center">
+  <img src="assets/v-moni.png" alt="v-moni icon" width="128" height="128" />
+</p>
 
-Cross-platform GPU-accelerated virtual monitor manager with an interactive viewer and per-display application launcher, built in **C++20 + CMake + SDL3 + Dear ImGui**.
+<h1 align="center">v-moni</h1>
+
+<p align="center">
+  Cross-platform GPU-accelerated virtual monitor manager with an interactive viewer and per-display application launcher, built in <strong>C++20 + CMake + SDL3 + Dear ImGui</strong>.
+</p>
+
+<p align="center">
+  <img src="assets/main.png" alt="v-moni Studio Console" width="840" />
+</p>
 
 ## Features
 
