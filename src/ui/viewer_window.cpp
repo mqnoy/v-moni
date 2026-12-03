@@ -724,39 +724,62 @@ void ViewerWindow::update_window_title() {
 }
 
 void ViewerWindow::render_placeholder(const SDL_FRect &viewport) {
-    SDL_SetRenderDrawColor(renderer_, 24, 28, 38, 255);
+    // Recessed studio monitor standby screen
+    SDL_SetRenderDrawColor(renderer_, 16, 18, 22, 255);
     SDL_RenderFillRect(renderer_, &viewport);
 
-    SDL_SetRenderDrawColor(renderer_, 70, 90, 130, 255);
+    // Physical inner bezel bevel
+    SDL_SetRenderDrawColor(renderer_, 10, 12, 15, 255);
     SDL_RenderRect(renderer_, &viewport);
+    const SDL_FRect inner{viewport.x + 2.0f, viewport.y + 2.0f, viewport.w - 4.0f, viewport.h - 4.0f};
+    SDL_SetRenderDrawColor(renderer_, 42, 48, 58, 255);
+    SDL_RenderRect(renderer_, &inner);
 
-    SDL_SetRenderDrawColor(renderer_, 210, 220, 240, 255);
-    const float cx = viewport.x + 24.0f;
-    const float cy = viewport.y + 32.0f;
+    const float cx = viewport.x + 28.0f;
+    const float cy = viewport.y + 34.0f;
+    SDL_SetRenderDrawColor(renderer_, 243, 156, 18, 255);
+    SDL_RenderDebugText(renderer_, cx, cy, "[ STANDBY ]  NO SIGNAL");
+
+    SDL_SetRenderDrawColor(renderer_, 215, 222, 234, 255);
     const std::string header =
-        "Waiting for frames from virtual display: " +
+        "Waiting for frames from: " +
         (display_info_.config.name.empty() ? display_info_.config.id : display_info_.config.name);
-    SDL_RenderDebugText(renderer_, cx, cy, header.c_str());
+    SDL_RenderDebugText(renderer_, cx, cy + 20.0f, header.c_str());
 
     char res_buf[128];
     std::snprintf(res_buf, sizeof(res_buf), "Target: %ux%u @ %uHz (scale %.2fx) | Handle: %s",
                   display_info_.config.resolution.width, display_info_.config.resolution.height,
                   display_info_.config.resolution.refresh_hz, display_info_.config.resolution.scale,
                   gpu_handle_type_name(stats_.last_handle_type));
-    SDL_RenderDebugText(renderer_, cx, cy + 18.0f, res_buf);
+    SDL_SetRenderDrawColor(renderer_, 150, 160, 175, 255);
+    SDL_RenderDebugText(renderer_, cx, cy + 38.0f, res_buf);
 
     if (!last_native_hook_note_.empty()) {
         SDL_SetRenderDrawColor(renderer_, 240, 190, 90, 255);
-        SDL_RenderDebugText(renderer_, cx, cy + 36.0f, last_native_hook_note_.c_str());
+        SDL_RenderDebugText(renderer_, cx, cy + 56.0f, last_native_hook_note_.c_str());
     }
 }
 
 void ViewerWindow::render_overlay() {
-    const SDL_FRect box{10.0f, 10.0f, 430.0f, 54.0f};
-    SDL_SetRenderDrawColor(renderer_, 12, 16, 24, 200);
+    // Hardware OSD module with drop shadow & top bevel highlight
+    const SDL_FRect shadow{12.0f, 12.0f, 446.0f, 56.0f};
+    SDL_SetRenderDrawColor(renderer_, 6, 8, 10, 170);
+    SDL_RenderFillRect(renderer_, &shadow);
+
+    const SDL_FRect box{10.0f, 10.0f, 446.0f, 56.0f};
+    SDL_SetRenderDrawColor(renderer_, 24, 27, 33, 225);
     SDL_RenderFillRect(renderer_, &box);
-    SDL_SetRenderDrawColor(renderer_, 80, 140, 220, 220);
+    SDL_SetRenderDrawColor(renderer_, 66, 73, 86, 255);
     SDL_RenderRect(renderer_, &box);
+
+    // Status LED dot
+    const SDL_FRect led{box.x + 12.0f, box.y + 13.0f, 8.0f, 8.0f};
+    if (pointer_lock_) {
+        SDL_SetRenderDrawColor(renderer_, 243, 156, 18, 255);
+    } else {
+        SDL_SetRenderDrawColor(renderer_, 46, 204, 113, 255);
+    }
+    SDL_RenderFillRect(renderer_, &led);
 
     char line1[160];
     std::snprintf(line1, sizeof(line1), "%ux%u | %.1f FPS | %.2f ms | %s",
@@ -767,11 +790,11 @@ void ViewerWindow::render_overlay() {
     const char *mode_line = pointer_lock_ ? "Mode: POINTER LOCK (Right Ctrl + Alt to release)"
                                           : "Mode: Normal (Viewport Mapping) | Escape: Right Ctrl + Alt";
 
-    SDL_SetRenderDrawColor(renderer_, 235, 242, 255, 255);
-    SDL_RenderDebugText(renderer_, box.x + 10.0f, box.y + 12.0f, line1);
-    SDL_SetRenderDrawColor(renderer_, pointer_lock_ ? 255 : 165, pointer_lock_ ? 195 : 215, pointer_lock_ ? 95 : 175,
+    SDL_SetRenderDrawColor(renderer_, 232, 236, 242, 255);
+    SDL_RenderDebugText(renderer_, box.x + 28.0f, box.y + 13.0f, line1);
+    SDL_SetRenderDrawColor(renderer_, pointer_lock_ ? 243 : 158, pointer_lock_ ? 180 : 210, pointer_lock_ ? 70 : 175,
                            255);
-    SDL_RenderDebugText(renderer_, box.x + 10.0f, box.y + 30.0f, mode_line);
+    SDL_RenderDebugText(renderer_, box.x + 12.0f, box.y + 34.0f, mode_line);
 }
 
 void ViewerWindow::render() {

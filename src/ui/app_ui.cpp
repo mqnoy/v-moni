@@ -1,4 +1,5 @@
 #include "ui/app_ui.hpp"
+#include "ui/skeuo_theme.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -79,14 +80,7 @@ bool AppUI::init() {
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ImGui::StyleColorsDark();
-
-    ImGuiStyle &style = ImGui::GetStyle();
-    style.WindowRounding = 6.0f;
-    style.FrameRounding = 4.0f;
-    style.GrabRounding = 4.0f;
-    style.FramePadding = ImVec2(8.0f, 5.0f);
-    style.ItemSpacing = ImVec2(8.0f, 6.0f);
+    skeuo::ApplySkeuoStyle();
 
     if (ImGui_ImplSDL3_InitForSDLRenderer(window_, renderer_) && ImGui_ImplSDLRenderer3_Init(renderer_)) {
         imgui_initialized_ = true;
@@ -98,8 +92,7 @@ bool AppUI::init() {
     run_preflight();
     refresh_displays();
 
-    const std::string backend_label = backend_.display ? backend_.display->backend_name() : "Unavailable";
-    set_status("Ready — Backend: " + backend_label, false);
+    set_status("Ready", false);
     return true;
 }
 
@@ -569,28 +562,33 @@ void AppUI::render_imgui_dashboard() {
 
     if (ImGui::Begin("v-moni Control Dashboard", nullptr, kRootFlags)) {
         const std::string backend_name = backend_.display ? backend_.display->backend_name() : "None";
-        ImGui::Text("v-moni Control Dashboard");
-        ImGui::SameLine();
-        ImGui::TextDisabled("| Backend: %s | Active Displays: %zu | Active Viewers: %zu", backend_name.c_str(),
-                            displays_.size(), viewers_.size());
+        ImDrawList *dl = ImGui::GetWindowDrawList();
 
-        ImGui::SameLine(ImGui::GetWindowWidth() - 295.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.16f, 0.16f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.22f, 0.22f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.12f, 0.12f, 1.0f));
-        if (ImGui::Button("Emergency Reset All Virtual Displays")) {
+        // Studio Console Top Header Strip
+        ImGui::BeginGroup();
+        const ImVec2 hdr_pos = ImGui::GetCursorScreenPos();
+        skeuo::DrawLedIndicator(dl, ImVec2(hdr_pos.x + 8.0f, hdr_pos.y + 11.0f), 5.0f,
+                                 backend_.display ? skeuo::Palette::LedGreen : skeuo::Palette::LedRed,
+                                 backend_.display != nullptr);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+        ImGui::Text("v-moni Studio Console");
+        ImGui::EndGroup();
+
+        ImGui::SameLine(std::max(380.0f, ImGui::GetWindowWidth() - 255.0f));
+        if (skeuo::TactileButton("Emergency Reset All", ImVec2(235.0f, 26.0f), IM_COL32(165, 42, 42, 255))) {
             emergency_reset_all_displays();
         }
-        ImGui::PopStyleColor(3);
 
+        ImGui::Spacing();
         ImGui::Separator();
+        ImGui::Spacing();
 
         render_imgui_preflight_section();
         ImGui::Spacing();
         render_imgui_system_monitor_section();
         ImGui::Spacing();
 
-        if (ImGui::BeginTable("MainColumns", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        if (ImGui::BeginTable("MainColumns", 2, ImGuiTableFlags_Resizable)) {
             ImGui::TableSetupColumn("Left", ImGuiTableColumnFlags_WidthStretch, 0.56f);
             ImGui::TableSetupColumn("Right", ImGuiTableColumnFlags_WidthStretch, 0.44f);
             ImGui::TableNextRow();
@@ -598,19 +596,28 @@ void AppUI::render_imgui_dashboard() {
             ImGui::TableSetColumnIndex(0);
             render_imgui_display_creator_section();
             ImGui::Spacing();
-            render_imgui_display_list_section();
+            render_imgui_app_launcher_section();
 
             ImGui::TableSetColumnIndex(1);
-            render_imgui_app_launcher_section();
+            render_imgui_display_list_section();
 
             ImGui::EndTable();
         }
 
+        ImGui::Spacing();
         ImGui::Separator();
         if (!status_message_.empty()) {
-            const ImVec4 col = status_is_error_ ? ImVec4(1.0f, 0.42f, 0.42f, 1.0f) : ImVec4(0.55f, 0.90f, 0.65f, 1.0f);
+            const ImVec2 st_pos = ImGui::GetCursorScreenPos();
+            skeuo::DrawLedIndicator(dl, ImVec2(st_pos.x + 7.0f, st_pos.y + 9.0f), 4.0f,
+                                     status_is_error_ ? skeuo::Palette::LedRed : skeuo::Palette::LedGreen, true);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 20.0f);
+            const ImVec4 col = status_is_error_ ? ImVec4(1.0f, 0.45f, 0.45f, 1.0f) : ImVec4(0.55f, 0.90f, 0.65f, 1.0f);
             ImGui::TextColored(col, "%s", status_message_.c_str());
+            ImGui::SameLine();
         }
+        ImGui::TextColored(ImVec4(0.62f, 0.65f, 0.71f, 1.0f),
+                           "|  Backend: %s  |  Displays: %zu  |  Viewers: %zu",
+                           backend_name.c_str(), displays_.size(), viewers_.size());
     }
     ImGui::End();
 
@@ -771,24 +778,34 @@ void AppUI::render_imgui_system_monitor_section() {
 }
 
 void AppUI::render_imgui_display_creator_section() {
-    if (ImGui::CollapsingHeader("Create Virtual Display", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (skeuo::BeginRackModule("CreateDisplayRack", "Display Generator", ImVec2(0, 0),
+                               skeuo::Palette::LedCyan, true)) {
         ImGui::InputText("Name", new_name_buf_.data(), new_name_buf_.size());
 
-        ImGui::Text("Presets:");
+        ImGui::TextColored(ImVec4(0.62f, 0.65f, 0.71f, 1.0f), "Presets:");
         ImGui::SameLine();
-        if (ImGui::SmallButton("1920x1080")) {
+        if (skeuo::TactileButton("1080p", ImVec2(64.0f, 24.0f), IM_COL32(50, 58, 70, 255),
+                                 new_width_ == 1920 && new_height_ == 1080)) {
             new_width_ = 1920;
             new_height_ = 1080;
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton("2560x1440")) {
+        if (skeuo::TactileButton("1440p", ImVec2(64.0f, 24.0f), IM_COL32(50, 58, 70, 255),
+                                 new_width_ == 2560 && new_height_ == 1440)) {
             new_width_ = 2560;
             new_height_ = 1440;
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton("3840x2160")) {
+        if (skeuo::TactileButton("4K", ImVec2(54.0f, 24.0f), IM_COL32(50, 58, 70, 255),
+                                 new_width_ == 3840 && new_height_ == 2160)) {
             new_width_ = 3840;
             new_height_ = 2160;
+        }
+        ImGui::SameLine();
+        if (skeuo::TactileButton("Ultrawide", ImVec2(82.0f, 24.0f), IM_COL32(50, 58, 70, 255),
+                                 new_width_ == 3440 && new_height_ == 1440)) {
+            new_width_ = 3440;
+            new_height_ = 1440;
         }
 
         ImGui::SetNextItemWidth(130.0f);
@@ -836,16 +853,22 @@ void AppUI::render_imgui_display_creator_section() {
             }
         }
 
-        if (ImGui::Button("Create Virtual Display##create_display_btn")) {
+        ImGui::Spacing();
+        if (skeuo::TactileButton("Create Virtual Display", ImVec2(210.0f, 30.0f), IM_COL32(38, 128, 78, 255))) {
             create_virtual_display();
         }
     }
+    skeuo::EndRackModule();
 }
 
 void AppUI::render_imgui_display_list_section() {
-    if (ImGui::CollapsingHeader("Active Virtual Displays", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (skeuo::BeginRackModule("ActiveDisplaysRack", "Active Virtual Displays", ImVec2(0, 0),
+                               displays_.empty() ? skeuo::Palette::LedOff : skeuo::Palette::LedGreen,
+                               !displays_.empty())) {
         if (displays_.empty()) {
-            ImGui::TextDisabled("No virtual displays created yet.");
+            ImGui::TextColored(ImVec4(0.62f, 0.65f, 0.71f, 1.0f),
+                               "No virtual displays active. Choose a preset above and press Create Virtual Display.");
+            skeuo::EndRackModule();
             return;
         }
 
@@ -914,24 +937,24 @@ void AppUI::render_imgui_display_list_section() {
                 toggle_temporary_primary(id, temp_primary);
             }
             ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.20f, 0.20f, 1.0f));
-            if (ImGui::Button("Destroy")) {
-                ImGui::PopStyleColor();
+            if (skeuo::TactileButton("Destroy", ImVec2(90.0f, 24.0f), IM_COL32(165, 42, 42, 255))) {
                 ImGui::EndChild();
                 ImGui::PopID();
                 destroy_virtual_display(id);
                 break;
             }
-            ImGui::PopStyleColor();
 
             ImGui::EndChild();
             ImGui::PopID();
         }
     }
+    skeuo::EndRackModule();
 }
 
 void AppUI::render_imgui_app_launcher_section() {
-    if (ImGui::CollapsingHeader("App Launcher", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (skeuo::BeginRackModule("AppLauncherRack", "Application Launcher", ImVec2(0, 0),
+                               displays_.empty() ? skeuo::Palette::LedOff : skeuo::Palette::LedAmber,
+                               !displays_.empty())) {
         ImGui::InputText("Executable", app_exec_buf_.data(), app_exec_buf_.size());
         ImGui::InputText("Arguments", app_args_buf_.data(), app_args_buf_.size());
         ImGui::InputText("Working Dir", app_workdir_buf_.data(), app_workdir_buf_.size());
@@ -986,7 +1009,7 @@ void AppUI::render_imgui_app_launcher_section() {
         ImGui::Checkbox("Set Virtual Display as Temporary Primary", &launch_temp_primary_);
 
         ImGui::BeginDisabled(displays_.empty());
-        if (ImGui::Button("Launch Application")) {
+        if (skeuo::TactileButton("Launch Application", ImVec2(190.0f, 30.0f), IM_COL32(46, 114, 178, 255))) {
             launch_application();
         }
         ImGui::EndDisabled();
@@ -1006,6 +1029,7 @@ void AppUI::render_imgui_app_launcher_section() {
             ImGui::PopID();
         }
     }
+    skeuo::EndRackModule();
 }
 
 #else
