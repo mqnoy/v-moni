@@ -96,6 +96,7 @@
           ++ linuxBuildInputs;
 
           VMONI_IMGUI_SRC_DIR = "${pkgs.imgui.src}";
+          LDFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-L${pkgs.glibc}/lib";
 
           shellHook = ''
             echo "v-moni devShell ready (C++20 / CMake / Ninja / SDL3 / Dear ImGui / wlroots / Catch2)"
