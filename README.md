@@ -73,6 +73,23 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+## Dependencies
+
+### Core Libraries
+- **[SDL3](https://github.com/libsdl-org/SDL)** (`zlib`) — Cross-platform windowing, input, and GPU rendering backend
+- **[Dear ImGui](https://github.com/ocornut/imgui)** (`MIT`) — Immediate-mode GUI (`sdl3-binding`, `sdlrenderer3-binding`)
+- **[nlohmann/json](https://github.com/nlohmann/json)** (`MIT`) — JSON configuration and serialization
+- **[Catch2](https://github.com/catchorg/Catch2)** (`BSL-1.0`) — Unit testing framework
+
+### Platform Backends
+- **Linux & NixOS:** `wlroots` (`MIT`), `Xwayland`, Wayland / DMA-BUF, VKMS ConfigFS
+- **Windows 10/11:** `IddCx` Virtual Display Driver (VDD/SudoVDA), DXGI Desktop Duplication (D3D11), Win32 API
+- **macOS 12+:** `CGVirtualDisplay`, `ScreenCaptureKit`, `IOSurface` / `Metal`, `CGEvent`, `AXUIElement`
+
 ## Documentation
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, platform backend details, data flow, and Decision Log.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
