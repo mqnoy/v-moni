@@ -795,7 +795,7 @@ Result<void> MacOSFrameCapture::start(const DisplayId &display_id) {
             session->stream_obj = (void *)stream;
             session->delegate_obj = (void *)delegate;
 #endif
-            sessions_.emplace(id, std::move(session));
+            sessions_.emplace(display_id, std::move(session));
             return Result<void>::ok();
         }
     } else {
