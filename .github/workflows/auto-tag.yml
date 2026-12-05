@@ -1,0 +1,74 @@
+name: Auto Tag
+
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  auto-tag:
+    name: Verify Version Sync & Auto-Tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TAG_TOKEN || github.token }}
+
+      - name: Verify version declarations match
+        id: version
+        run: |
+          CMAKE_VER=$(sed -nE 's/^project\(vmoni VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt)
+          FLAKE_VER=$(sed -nE 's/^[[:space:]]*version = "([0-9]+\.[0-9]+\.[0-9]+)";/\1/p' flake.nix)
+          VCPKG_VER=$(sed -nE 's/^[[:space:]]*"version-string": "([0-9]+\.[0-9]+\.[0-9]+)",/\1/p' vcpkg.json)
+          CPP_VER=$(sed -nE 's/.*return "([0-9]+\.[0-9]+\.[0-9]+)";.*/\1/p' src/core/version.cpp)
+
+          echo "CMakeLists.txt:      ${CMAKE_VER}"
+          echo "flake.nix:           ${FLAKE_VER}"
+          echo "vcpkg.json:          ${VCPKG_VER}"
+          echo "src/core/version.cpp: ${CPP_VER}"
+
+          if [ -z "${CMAKE_VER}" ]; then
+            echo "::error::Failed to parse version from CMakeLists.txt"
+            exit 1
+          fi
+
+          if [ "${CMAKE_VER}" != "${FLAKE_VER}" ] || \
+             [ "${CMAKE_VER}" != "${VCPKG_VER}" ] || \
+             [ "${CMAKE_VER}" != "${CPP_VER}" ]; then
+            echo "::error::Version mismatch across CMakeLists.txt, flake.nix, vcpkg.json, and src/core/version.cpp"
+            exit 1
+          fi
+
+          echo "version=${CMAKE_VER}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${CMAKE_VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check if tag already exists
+        id: check
+        run: |
+          if git rev-parse "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "Tag ${{ steps.version.outputs.tag }} already exists; skipping."
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Create and push tag
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${{ steps.version.outputs.tag }}" -m "Release ${{ steps.version.outputs.tag }}"
+          git push origin "${{ steps.version.outputs.tag }}"
+
+      - name: Trigger Release workflow (fallback when using GITHUB_TOKEN)
+        if: steps.check.outputs.exists == 'false' && secrets.RELEASE_TAG_TOKEN == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release.yml --ref "${{ steps.version.outputs.tag }}"
