@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
 ### Added
 - Cross-platform OS run-at-startup registration via `IStartupManager` (`LinuxStartupManager` using XDG autostart `.desktop`, `WindowsStartupManager` using `HKCU\...\Run`, `MacOSStartupManager` using `~/Library/LaunchAgents/com.vmoni.app.plist`).
 - Persistent UI settings (`UiSettings`) and startup automation options (`StartupConfig`: `run_at_startup`, `auto_restore_displays`, `auto_open_viewers`, `auto_launch_presets`) in `AppConfig` (schema v2, backward-compatible with v1).

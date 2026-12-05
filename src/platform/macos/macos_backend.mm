@@ -662,16 +662,16 @@ MacOSFrameCapture::~MacOSFrameCapture() {
     }
 }
 
-Result<void> MacOSFrameCapture::start(const DisplayId &id) {
+Result<void> MacOSFrameCapture::start(const DisplayId &display_id) {
     if (@available(macOS 12.3, *)) {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
-        if (sessions_.contains(id)) {
+        if (sessions_.contains(display_id)) {
             return Result<void>::ok();
         }
 
-        const auto cg_id_opt = state_->get_cg_display_id(id);
+        const auto cg_id_opt = state_->get_cg_display_id(display_id);
         if (!cg_id_opt.has_value()) {
-            return Result<void>::err("Cannot start capture; unknown display: " + id);
+            return Result<void>::err("Cannot start capture; unknown display: " + display_id);
         }
         const CGDirectDisplayID target_cg_id = *cg_id_opt;
 
@@ -727,14 +727,15 @@ Result<void> MacOSFrameCapture::start(const DisplayId &id) {
             }
 
             auto session = std::make_shared<MacOSCaptureSession>();
-            session->display_id = id;
+            session->display_id = display_id;
             session->cg_display_id = target_cg_id;
 #if __has_feature(objc_arc)
             session->metal_device = (__bridge_retained void *)mtl_device;
 #else
             session->metal_device = (void *)mtl_device; // MTLCreateSystemDefaultDevice returns +1
 #endif
-            session->capture_queue = dispatch_queue_create(("dev.vmoni.capture." + id).c_str(), DISPATCH_QUEUE_SERIAL);
+            session->capture_queue =
+                dispatch_queue_create(("dev.vmoni.capture." + display_id).c_str(), DISPATCH_QUEUE_SERIAL);
 
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matched_display excludingWindows:@[]];
 
