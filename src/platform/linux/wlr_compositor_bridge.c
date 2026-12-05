@@ -2,6 +2,8 @@
 
 #include "platform/linux/wlr_compositor_bridge.h"
 
+#include <stdio.h>
+
 #if defined(VMONI_HAS_WLROOTS)
 
 #include <drm_fourcc.h>
