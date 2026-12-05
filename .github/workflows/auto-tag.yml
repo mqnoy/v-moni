@@ -67,8 +67,11 @@ jobs:
           git push origin "${{ steps.version.outputs.tag }}"
 
       - name: Trigger Release workflow (fallback when using GITHUB_TOKEN)
-        if: steps.check.outputs.exists == 'false' && secrets.RELEASE_TAG_TOKEN == ''
+        if: steps.check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
         run: |
-          gh workflow run release.yml --ref "${{ steps.version.outputs.tag }}"
+          if [ -z "${RELEASE_TAG_TOKEN}" ]; then
+            gh workflow run release.yml --ref "${{ steps.version.outputs.tag }}"
+          fi
