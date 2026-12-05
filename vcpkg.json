@@ -8,7 +8,7 @@
       "name": "imgui",
       "features": [
         "sdl3-binding",
-        "sdlrenderer3-binding"
+        "sdl3-renderer-binding"
       ]
     },
     "nlohmann-json",
