@@ -18,6 +18,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi1_4.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <wrl/client.h>
+#include <mutex>
+#include <unordered_map>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -119,6 +125,228 @@ std::vector<GpuUsageInfo> query_nvidia_smi() {
         }
     }
     ::pclose(pipe);
+    return out;
+}
+#elif defined(_WIN32)
+std::string win_wide_to_utf8(const wchar_t *wstr) {
+    if (wstr == nullptr || wstr[0] == L'\0') {
+        return {};
+    }
+    const int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(len - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+uint64_t luid_to_u64(const LUID &luid) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(luid.HighPart)) << 32) |
+           static_cast<uint64_t>(luid.LowPart);
+}
+
+std::optional<std::pair<uint64_t, uint32_t>> parse_pdh_gpu_instance(const wchar_t *name) {
+    if (name == nullptr) {
+        return std::nullopt;
+    }
+    const wchar_t *luid_pos = wcsstr(name, L"luid_0x");
+    if (luid_pos == nullptr) {
+        return std::nullopt;
+    }
+    wchar_t *end1 = nullptr;
+    const unsigned long hi = wcstoul(luid_pos + 7, &end1, 16);
+    if (end1 == nullptr || wcsncmp(end1, L"_0x", 3) != 0) {
+        return std::nullopt;
+    }
+    wchar_t *end2 = nullptr;
+    const unsigned long lo = wcstoul(end1 + 3, &end2, 16);
+    if (end2 == end1 + 3) {
+        return std::nullopt;
+    }
+
+    uint32_t eng_id = 0;
+    if (const wchar_t *eng_pos = wcsstr(end2, L"_eng_"); eng_pos != nullptr) {
+        eng_id = static_cast<uint32_t>(wcstoul(eng_pos + 5, nullptr, 10));
+    }
+
+    const uint64_t luid_key = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    return std::make_pair(luid_key, eng_id);
+}
+
+std::unordered_map<uint64_t, float> query_pdh_gpu_utilization() {
+    std::unordered_map<uint64_t, float> result;
+
+    using PdhOpenQueryWFn = PDH_STATUS(WINAPI *)(LPCWSTR, DWORD_PTR, PDH_HQUERY *);
+    using PdhAddEnglishCounterWFn = PDH_STATUS(WINAPI *)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER *);
+    using PdhCollectQueryDataFn = PDH_STATUS(WINAPI *)(PDH_HQUERY);
+    using PdhGetFormattedCounterArrayWFn = PDH_STATUS(WINAPI *)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD,
+                                                                PPDH_FMT_COUNTERVALUE_ITEM_W);
+
+    static HMODULE pdh_mod = LoadLibraryW(L"pdh.dll");
+    if (pdh_mod == nullptr) {
+        return result;
+    }
+    static const auto fn_open = reinterpret_cast<PdhOpenQueryWFn>(GetProcAddress(pdh_mod, "PdhOpenQueryW"));
+    static const auto fn_add =
+        reinterpret_cast<PdhAddEnglishCounterWFn>(GetProcAddress(pdh_mod, "PdhAddEnglishCounterW"));
+    static const auto fn_collect = reinterpret_cast<PdhCollectQueryDataFn>(GetProcAddress(pdh_mod, "PdhCollectQueryData"));
+    static const auto fn_array =
+        reinterpret_cast<PdhGetFormattedCounterArrayWFn>(GetProcAddress(pdh_mod, "PdhGetFormattedCounterArrayW"));
+    if (fn_open == nullptr || fn_add == nullptr || fn_collect == nullptr || fn_array == nullptr) {
+        return result;
+    }
+
+    static std::mutex pdh_mutex;
+    static PDH_HQUERY query = nullptr;
+    static PDH_HCOUNTER counter = nullptr;
+    static bool initialized = false;
+
+    std::lock_guard<std::mutex> lock(pdh_mutex);
+    if (!initialized) {
+        if (fn_open(nullptr, 0, &query) == ERROR_SUCCESS &&
+            fn_add(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter) == ERROR_SUCCESS) {
+            (void)fn_collect(query); // Prime baseline sample
+            initialized = true;
+        }
+        return result;
+    }
+
+    if (fn_collect(query) != ERROR_SUCCESS) {
+        return result;
+    }
+
+    DWORD buf_size = 0;
+    DWORD item_count = 0;
+    const PDH_STATUS size_st = fn_array(counter, PDH_FMT_DOUBLE, &buf_size, &item_count, nullptr);
+    if (size_st != static_cast<PDH_STATUS>(PDH_MORE_DATA) || buf_size == 0) {
+        return result;
+    }
+
+    std::vector<uint8_t> raw(buf_size, 0);
+    auto *items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(raw.data());
+    if (fn_array(counter, PDH_FMT_DOUBLE, &buf_size, &item_count, items) != ERROR_SUCCESS) {
+        return result;
+    }
+
+    // Sum utilization across processes per (LUID, engine), then take the busiest engine per GPU.
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, double>> per_luid_engine;
+    for (DWORD i = 0; i < item_count; ++i) {
+        const auto &it = items[i];
+        if (it.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA && it.FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) {
+            continue;
+        }
+        if (it.FmtValue.doubleValue <= 0.0) {
+            continue;
+        }
+        const auto parsed = parse_pdh_gpu_instance(it.szName);
+        if (!parsed.has_value()) {
+            continue;
+        }
+        per_luid_engine[parsed->first][parsed->second] += it.FmtValue.doubleValue;
+    }
+
+    for (const auto &[luid_key, engines] : per_luid_engine) {
+        double max_eng = 0.0;
+        for (const auto &[_, val] : engines) {
+            max_eng = std::max(max_eng, val);
+        }
+        result[luid_key] = std::clamp(static_cast<float>(max_eng), 0.0f, 100.0f);
+    }
+    return result;
+}
+
+std::vector<GpuUsageInfo> query_windows_nvidia_smi() {
+    std::vector<GpuUsageInfo> out;
+
+    static bool checked_path = false;
+    static std::wstring smi_path;
+    if (!checked_path) {
+        checked_path = true;
+        wchar_t buf[MAX_PATH]{};
+        if (SearchPathW(nullptr, L"nvidia-smi.exe", nullptr, MAX_PATH, buf, nullptr) > 0) {
+            smi_path = buf;
+        }
+    }
+    if (smi_path.empty()) {
+        return out;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        return out;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+
+    std::wstring cmd =
+        L"\"" + smi_path +
+        L"\" --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits";
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
+                                   &pi);
+    CloseHandle(write_pipe);
+
+    if (!ok) {
+        CloseHandle(read_pipe);
+        return out;
+    }
+
+    std::string raw_output;
+    char chunk[512];
+    DWORD bytes_read = 0;
+    while (ReadFile(read_pipe, chunk, sizeof(chunk) - 1, &bytes_read, nullptr) && bytes_read > 0) {
+        raw_output.append(chunk, bytes_read);
+    }
+    CloseHandle(read_pipe);
+    WaitForSingleObject(pi.hProcess, 1500);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    std::stringstream lines(raw_output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        line = trim_copy(line);
+        if (line.empty()) {
+            continue;
+        }
+        std::stringstream ss(line);
+        std::string name, util_s, mem_used_s, mem_tot_s, temp_s;
+        if (std::getline(ss, name, ',') && std::getline(ss, util_s, ',') && std::getline(ss, mem_used_s, ',') &&
+            std::getline(ss, mem_tot_s, ',') && std::getline(ss, temp_s, ',')) {
+            GpuUsageInfo g;
+            g.name = trim_copy(name);
+            try {
+                g.utilization_percent = std::clamp(std::stof(trim_copy(util_s)), 0.0f, 100.0f);
+            } catch (...) {
+                g.utilization_percent = -1.0f;
+            }
+            try {
+                g.vram_used_mb = static_cast<uint64_t>(std::stoull(trim_copy(mem_used_s)));
+                g.vram_total_mb = static_cast<uint64_t>(std::stoull(trim_copy(mem_tot_s)));
+            } catch (...) {
+                g.vram_used_mb = 0;
+                g.vram_total_mb = 0;
+            }
+            try {
+                g.temperature_c = std::stoi(trim_copy(temp_s));
+            } catch (...) {
+                g.temperature_c = -1;
+            }
+            out.push_back(std::move(g));
+        }
+    }
     return out;
 }
 #endif
@@ -446,6 +674,103 @@ std::vector<GpuUsageInfo> SystemMonitor::sample_gpus() const {
 
             gpus.push_back(std::move(g));
         }
+    }
+#elif defined(_WIN32)
+    const auto pdh_utils = query_pdh_gpu_utilization();
+    const auto nv_gpus = query_windows_nvidia_smi();
+
+    using CreateDXGIFactory1Fn = HRESULT(WINAPI *)(REFIID, void **);
+    static HMODULE dxgi_mod = LoadLibraryW(L"dxgi.dll");
+    static const auto fn_create_factory =
+        dxgi_mod ? reinterpret_cast<CreateDXGIFactory1Fn>(GetProcAddress(dxgi_mod, "CreateDXGIFactory1")) : nullptr;
+
+    if (fn_create_factory != nullptr) {
+        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        if (SUCCEEDED(fn_create_factory(IID_PPV_ARGS(factory.GetAddressOf())))) {
+            std::unordered_map<uint64_t, size_t> seen_luid_index;
+            std::unordered_map<uint64_t, size_t> seen_pci_index;
+            for (UINT idx = 0;; ++idx) {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapters1(idx, adapter.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) {
+                    break;
+                }
+                DXGI_ADAPTER_DESC1 desc{};
+                if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+                    continue;
+                }
+
+                const uint64_t luid_key = luid_to_u64(desc.AdapterLuid);
+                const uint64_t pci_key =
+                    (static_cast<uint64_t>(desc.VendorId) << 32) | static_cast<uint64_t>(desc.DeviceId);
+
+                float util_pct = 0.0f;
+                if (auto it = pdh_utils.find(luid_key); it != pdh_utils.end()) {
+                    util_pct = it->second;
+                }
+
+                // Skip duplicate DXGI entries for the same physical GPU (common on Optimus / IddCx laptops),
+                // keeping the highest observed utilization.
+                if (auto it = seen_luid_index.find(luid_key); it != seen_luid_index.end()) {
+                    gpus[it->second].utilization_percent = std::max(gpus[it->second].utilization_percent, util_pct);
+                    continue;
+                }
+                if (desc.VendorId != 0 && desc.DeviceId != 0) {
+                    if (auto it = seen_pci_index.find(pci_key); it != seen_pci_index.end()) {
+                        gpus[it->second].utilization_percent =
+                            std::max(gpus[it->second].utilization_percent, util_pct);
+                        continue;
+                    }
+                }
+
+                GpuUsageInfo g;
+                g.name = win_wide_to_utf8(desc.Description);
+                if (g.name.empty()) {
+                    g.name = "GPU " + std::to_string(idx);
+                }
+
+                g.vram_total_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ull * 1024ull);
+                Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+                if (SUCCEEDED(adapter.As(&adapter3))) {
+                    DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+                    if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                        g.vram_used_mb = vmi.CurrentUsage / (1024ull * 1024ull);
+                        if (g.vram_total_mb == 0 && vmi.Budget > 0) {
+                            g.vram_total_mb = vmi.Budget / (1024ull * 1024ull);
+                        }
+                    }
+                }
+
+                g.utilization_percent = util_pct;
+
+                if (desc.VendorId == 0x10DE) {
+                    for (const auto &nv : nv_gpus) {
+                        if (g.name == nv.name || g.name.find("NVIDIA") != std::string::npos) {
+                            if (nv.utilization_percent >= 0.0f) {
+                                g.utilization_percent = nv.utilization_percent;
+                            }
+                            if (nv.vram_total_mb > 0) {
+                                g.vram_used_mb = nv.vram_used_mb;
+                                g.vram_total_mb = nv.vram_total_mb;
+                            }
+                            if (nv.temperature_c >= 0) {
+                                g.temperature_c = nv.temperature_c;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                seen_luid_index[luid_key] = gpus.size();
+                if (desc.VendorId != 0 && desc.DeviceId != 0) {
+                    seen_pci_index[pci_key] = gpus.size();
+                }
+                gpus.push_back(std::move(g));
+            }
+        }
+    }
+
+    if (gpus.empty() && !nv_gpus.empty()) {
+        gpus = nv_gpus;
     }
 #endif
 

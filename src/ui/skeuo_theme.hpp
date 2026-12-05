@@ -74,7 +74,11 @@ inline void ApplySkeuoStyle() {
 
     colors[ImGuiCol_Tab]                  = ImVec4(0.137f, 0.153f, 0.180f, 1.00f);
     colors[ImGuiCol_TabHovered]           = ImVec4(0.220f, 0.247f, 0.294f, 1.00f);
+#if defined(IMGUI_VERSION_NUM) && IMGUI_VERSION_NUM >= 19100
+    colors[ImGuiCol_TabSelected]          = ImVec4(0.196f, 0.224f, 0.271f, 1.00f);
+#else
     colors[ImGuiCol_TabActive]            = ImVec4(0.196f, 0.224f, 0.271f, 1.00f);
+#endif
 
     colors[ImGuiCol_SliderGrab]           = ImVec4(0.204f, 0.675f, 0.878f, 1.00f);
     colors[ImGuiCol_SliderGrabActive]     = ImVec4(0.290f, 0.749f, 0.941f, 1.00f);

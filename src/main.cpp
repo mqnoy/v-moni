@@ -1,3 +1,4 @@
+#include "core/version.hpp"
 #include "platform/interfaces.hpp"
 #include "ui/app_ui.hpp"
 
@@ -63,7 +64,8 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
-            std::printf("v-moni 0.1.0\n");
+            const std::string_view ver = vmoni::version();
+            std::printf("v-moni %.*s\n", static_cast<int>(ver.size()), ver.data());
             return 0;
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {

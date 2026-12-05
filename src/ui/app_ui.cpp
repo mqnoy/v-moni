@@ -1,5 +1,14 @@
+#include "core/version.hpp"
 #include "ui/app_ui.hpp"
 #include "ui/skeuo_theme.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -59,7 +68,8 @@ bool AppUI::init() {
     }
 
     const SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    window_ = SDL_CreateWindow("v-moni — Virtual Display Manager", 1120, 760, flags);
+    const std::string title = "v-moni v" + std::string(vmoni::version()) + " — Virtual Display Manager";
+    window_ = SDL_CreateWindow(title.c_str(), 1120, 760, flags);
     if (!window_) {
         return false;
     }
@@ -901,6 +911,70 @@ void AppUI::render_imgui_preflight_section() {
         if (ImGui::SmallButton("Re-run Pre-flight")) {
             run_preflight();
         }
+#ifdef _WIN32
+        if (failed_required > 0) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Install VDD Driver (Admin)")) {
+                wchar_t exe_path[MAX_PATH]{};
+                std::wstring exe_dir;
+                if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+                    exe_dir = exe_path;
+                    const size_t slash = exe_dir.find_last_of(L"\\/");
+                    if (slash != std::wstring::npos) {
+                        exe_dir.resize(slash);
+                    } else {
+                        exe_dir.clear();
+                    }
+                }
+                std::wstring vdd_dir = exe_dir.empty() ? L"drivers\\vdd" : (exe_dir + L"\\drivers\\vdd");
+                for (size_t pos = 0; (pos = vdd_dir.find(L'\'', pos)) != std::wstring::npos; pos += 2) {
+                    vdd_dir.replace(pos, 1, L"''");
+                }
+                const std::wstring ps_args =
+                    L"-NoProfile -ExecutionPolicy Bypass -Command \""
+                    L"$vddDir = '" +
+                    vdd_dir +
+                    L"'; "
+                    L"$installed = $false; "
+                    L"if (Test-Path $vddDir) { "
+                    L"  $infs = Get-ChildItem -Path $vddDir -Filter '*.inf' -Recurse -ErrorAction SilentlyContinue; "
+                    L"  if ($infs) { "
+                    L"    foreach ($inf in $infs) { pnputil /add-driver $inf.FullName /install }; "
+                    L"    $installed = ($LASTEXITCODE -eq 0) "
+                    L"  } "
+                    L"}; "
+                    L"if (-not $installed -and (Get-Command winget -ErrorAction SilentlyContinue)) { "
+                    L"  winget install --id VirtualDrivers.Virtual-Display-Driver -e "
+                    L"--accept-package-agreements --accept-source-agreements; "
+                    L"  $installed = ($LASTEXITCODE -eq 0) "
+                    L"}; "
+                    L"if (-not $installed) { "
+                    L"  try { "
+                    L"    $rel = Invoke-RestMethod 'https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest'; "
+                    L"    $asset = $rel.assets | Where-Object { $_.name -match 'x64.*\\.zip$' -or $_.name -match 'VDD.*\\.zip$' } | Select-Object -First 1; "
+                    L"    if ($asset) { "
+                    L"      $zip = Join-Path $env:TEMP 'vmoni-vdd.zip'; "
+                    L"      $ext = Join-Path $env:TEMP 'vmoni-vdd'; "
+                    L"      Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip; "
+                    L"      Expand-Archive -Path $zip -DestinationPath $ext -Force; "
+                    L"      Get-ChildItem -Path $ext -Filter '*.inf' -Recurse | ForEach-Object { pnputil /add-driver $_.FullName /install }; "
+                    L"      $installed = ($LASTEXITCODE -eq 0) "
+                    L"    } "
+                    L"  } catch { Write-Warning $_ } "
+                    L"}; "
+                    L"if (-not $installed) { Start-Process 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases' }; "
+                    L"Read-Host 'Press Enter to close'\"";
+                HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"powershell.exe", ps_args.c_str(), nullptr, SW_SHOWNORMAL);
+                if (reinterpret_cast<INT_PTR>(res) <= 32) {
+                    status_message_ = "Failed to launch elevated VDD installer (UAC cancelled or unavailable).";
+                    status_is_error_ = true;
+                } else {
+                    status_message_ = "Launched elevated VDD installer; click 'Re-run Pre-flight' once finished.";
+                    status_is_error_ = false;
+                }
+            }
+        }
+#endif
 
         for (const auto &chk : preflight_checks_) {
             const ImVec4 col =
