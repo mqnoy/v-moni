@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
 ### Added
 - Windows **Isolated App Display** (`DisplayMode::IsolatedApp`) windowed fallback using `PrintWindow(..., PW_RENDERFULLCONTENT)` into `CpuRGBA`, automatic `HWND` binding (`!WS_EX_TOOLWINDOW`), and window-mapped `SendInput` — works out of the box without requiring an IddCx driver.
 - Native `ParsecVDD` IOCTL support (`{00b41627-04c4-429e-a26e-0265cf50c8fa}`, `kIoctlParsecVddAdd` / `kIoctlParsecVddRemove` / `kIoctlParsecVddUpdate` 500 ms watchdog keepalive) and `MTTVirtualDisplayPipe` (`SETDISPLAYCOUNT`) support for `DisplayMode::ExtendedOS`.
