@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Windows **Isolated App Display** (`DisplayMode::IsolatedApp`) windowed fallback using `PrintWindow(..., PW_RENDERFULLCONTENT)` into `CpuRGBA`, automatic `HWND` binding (`!WS_EX_TOOLWINDOW`), and window-mapped `SendInput` — works out of the box without requiring an IddCx driver.
+- Native `ParsecVDD` IOCTL support (`{00b41627-04c4-429e-a26e-0265cf50c8fa}`, `kIoctlParsecVddAdd` / `kIoctlParsecVddRemove` / `kIoctlParsecVddUpdate` 500 ms watchdog keepalive) and `MTTVirtualDisplayPipe` (`SETDISPLAYCOUNT`) support for `DisplayMode::ExtendedOS`.
+- Windows `CursorOverlay` extraction (`GetCursorInfo` + `DrawIconEx` with dual-background alpha reconstruction) and per-display virtual cursor tracking across Normal Mode, Pointer Lock Mode, and physical virtual-monitor movement.
+- Windows 1-click **Install VDD Driver (Admin)** button in the ImGui Pre-Flight Checks panel (`vmoni.exe`) and [install-windows-vdd.ps1](scripts/install-windows-vdd.ps1), supporting offline bundled `drivers/vdd/*.inf`, `winget`, and automatic GitHub Releases fallback with UAC elevation.
+- Bundled signed `Virtual-Display-Driver` (`drivers/vdd/`) in the Windows release `.zip` and automatic `pnputil` driver installation in the NSIS `.exe` installer (`.github/workflows/release.yml`).
+- Windows development guide ([docs/WINDOWS_DEV.md](docs/WINDOWS_DEV.md)) covering MSVC + vcpkg setup, IddCx VDD installation, architecture, and troubleshooting.
+- Updated [assets/main.png](assets/main.png) with the verified Windows 10 screenshot.
+- Displayed the current `vmoni::version()` string in the main window title bar (`v-moni vX.Y.Z — Virtual Display Manager`) and `--version` CLI output.
+
+### Fixed
+- Improved Windows IddCx Virtual Display Driver detection in `WindowsVirtualDisplay::detect_vdd_driver()` using `SetupDiGetClassDevsW` (`GUID_DEVCLASS_DISPLAY`), prevented `create_display()` from re-binding an already-active device, and skipped redundant `ChangeDisplaySettingsExW` calls when the target mode already matches.
+- Added 1.5s DXGI output retry, `D3D11_USAGE_STAGING` CPU readback, and automatic GDI `BitBlt(..., SRCCOPY)` fallback in `WindowsFrameCapture` when `IDXGIOutput1::DuplicateOutput` is unavailable on hybrid GPUs.
+- Guarded `ImGuiCol_TabSelected` vs `ImGuiCol_TabActive` in [src/ui/skeuo_theme.hpp](src/ui/skeuo_theme.hpp) for Dear ImGui 1.91+ / vcpkg `1.93.1` compatibility and fixed `status_message_` references in [src/ui/app_ui.cpp](src/ui/app_ui.cpp).
+- Kept host cursor on the viewer window during Normal Mode mouse moves in `WindowsInputInjector` so the cursor never vanishes while hovering or clicking.
+- Implemented Windows GPU telemetry in `SystemMonitor::sample_gpus()` ([src/core/system_monitor.cpp](src/core/system_monitor.cpp)) using DXGI 1.4 (`IDXGIAdapter3::QueryVideoMemoryInfo`), PDH GPU Engine utilization (`PdhAddEnglishCounterW`), and silent `nvidia-smi.exe` (`CREATE_NO_WINDOW`) enrichment.
+
+### Removed
+- Removed unnecessary `docs/DESIGN.md` from packaged Linux and Windows release artifacts in `.github/workflows/release.yml`.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

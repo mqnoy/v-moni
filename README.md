@@ -59,11 +59,18 @@ Then in `v-moni`, choose **Display Mode → OS Extended Monitor (3rd Monitor via
 
 ### Windows (MSVC + vcpkg)
 
-```powershell
-cmake -B build -G "Visual Studio 17 2022" -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
+- **Isolated App Display** works out of the box with no external driver required.
+- For **OS Extended Monitor**, install a signed open-source/free IddCx driver (recommended on Windows 10/11: `Parsec.ParsecVDD`):
+   ```powershell
+   winget install --id Parsec.ParsecVDD -e --accept-package-agreements --accept-source-agreements
+   ```
+   (Alternatively, run `scripts/install-windows-vdd.ps1` or click **Install VDD Driver (Admin)** in the `vmoni` Pre-Flight Checks panel.)
+- Build and run tests (see [docs/WINDOWS_DEV.md](docs/WINDOWS_DEV.md) for full toolchain setup):
+   ```powershell
+   cmake -B build -G "Visual Studio 17 2022" -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+   cmake --build build --config Release
+   ctest --test-dir build -C Release --output-on-failure
+   ```
 
 ### macOS (Xcode Clang + vcpkg)
 
@@ -83,12 +90,13 @@ ctest --test-dir build --output-on-failure
 
 ### Platform Backends
 - **Linux & NixOS:** `wlroots` (`MIT`), `Xwayland`, Wayland / DMA-BUF, VKMS ConfigFS
-- **Windows 10/11:** `IddCx` Virtual Display Driver (VDD/SudoVDA), DXGI Desktop Duplication (D3D11), Win32 API
+- **Windows 10/11:** Windowed `IsolatedApp` capture (`PrintWindow`), `IddCx` Virtual Display Driver (`ParsecVDD` IOCTL / `MttVDD` / `SudoVDA`), DXGI Desktop Duplication + GDI `BitBlt` fallback, Win32 `SendInput` + `CursorOverlay`
 - **macOS 12+:** `CGVirtualDisplay`, `ScreenCaptureKit`, `IOSurface` / `Metal`, `CGEvent`, `AXUIElement`
 
 ## Documentation
 
-See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, platform backend details, data flow, and Decision Log.
+- [docs/DESIGN.md](docs/DESIGN.md) — Full architecture, platform backend details, data flow, and Decision Log.
+- [docs/WINDOWS_DEV.md](docs/WINDOWS_DEV.md) — Windows 10/11 toolchain setup, IddCx VDD configuration, building, and troubleshooting.
 
 ## License
 

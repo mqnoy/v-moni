@@ -79,8 +79,8 @@ flowchart TD
 
 | Component | Linux & NixOS (`src/platform/linux/`) | Windows (`src/platform/windows/`) | macOS (`src/platform/macos/`, `.mm`) |
 |---|---|---|---|
-| **Virtual Display** | Nested Wayland compositor (`wlroots`) + XWayland (user-space) | Bridge to open-source `IddCx` driver (IOCTL / named pipe) | `CGVirtualDisplay` (CoreGraphics, macOS 12+) |
-| **GPU Capture** | DMA-BUF fd → `VkImage` (zero-copy) | DXGI Desktop Duplication (`IDXGIOutputDuplication` / D3D11) | `ScreenCaptureKit` (`SCStream`) → `IOSurface` / `MTLTexture` |
+| **Virtual Display** | Nested Wayland compositor (`wlroots`) + XWayland (user-space) | Windowed `IsolatedApp` mode + `IddCx` driver bridge (`ParsecVDD` IOCTL / `MttVDD` / `SudoVDA`) for `ExtendedOS` | `CGVirtualDisplay` (CoreGraphics, macOS 12+) |
+| **GPU Capture** | DMA-BUF fd → `VkImage` (zero-copy) | DXGI Desktop Duplication (D3D11 staging) with `BitBlt` / `PrintWindow` fallback + `CursorOverlay` | `ScreenCaptureKit` (`SCStream`) → `IOSurface` / `MTLTexture` |
 | **Input Injection** | Direct Wayland seat events (`wlr_seat`) | `SendInput` (absolute & relative mapping to `HMONITOR`) | `CGEventPost` (mapped to virtual display coordinates) |
 | **App Launcher** | Spawn child process with `WAYLAND_DISPLAY` / `DISPLAY` | `CreateProcess` + `SetWinEventHook` → `SetWindowPos` | `NSWorkspace` + `AXUIElement` window placement |
 
