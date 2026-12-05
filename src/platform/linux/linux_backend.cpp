@@ -1466,6 +1466,129 @@ Result<void> LinuxAppLauncher::terminate(uint64_t pid) {
     return Result<void>::ok();
 }
 
+namespace {
+
+std::string quote_desktop_exec_arg(std::string_view arg) {
+    std::string out = "\"";
+    for (char c : arg) {
+        if (c == '"' || c == '\\' || c == '$' || c == '`') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string resolve_linux_self_exe(const std::string &fallback_exe) {
+    std::error_code ec;
+    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !self.empty()) {
+        return self.string();
+    }
+    return fallback_exe;
+}
+
+} // namespace
+
+LinuxStartupManager::LinuxStartupManager(std::filesystem::path desktop_file_override)
+    : desktop_file_override_(std::move(desktop_file_override)) {}
+
+std::filesystem::path LinuxStartupManager::startup_entry_path() const {
+    if (!desktop_file_override_.empty()) {
+        return desktop_file_override_;
+    }
+    if (const char *xdg = std::getenv("XDG_CONFIG_HOME"); xdg != nullptr && xdg[0] != '\0') {
+        return std::filesystem::path(xdg) / "autostart" / "v-moni.desktop";
+    }
+    if (const char *home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        return std::filesystem::path(home) / ".config" / "autostart" / "v-moni.desktop";
+    }
+    return {};
+}
+
+bool LinuxStartupManager::is_supported() const { return !startup_entry_path().empty(); }
+
+bool LinuxStartupManager::is_enabled() const {
+    const auto path = startup_entry_path();
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        return false;
+    }
+
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line == "Hidden=true" || line == "X-GNOME-Autostart-enabled=false") {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<void> LinuxStartupManager::set_enabled(bool enable, const std::string &executable_path,
+                                              const std::vector<std::string> &args) {
+    const auto path = startup_entry_path();
+    if (path.empty()) {
+        return Result<void>::err("Cannot determine XDG autostart directory (HOME / XDG_CONFIG_HOME unset)");
+    }
+
+    if (!enable) {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            std::filesystem::remove(path, ec);
+            if (ec) {
+                return Result<void>::err("Failed to remove autostart entry: " + ec.message());
+            }
+        }
+        return Result<void>::ok();
+    }
+
+    const std::string resolved_exe = resolve_linux_self_exe(executable_path);
+    if (resolved_exe.empty()) {
+        return Result<void>::err("Cannot resolve v-moni executable path for startup registration");
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return Result<void>::err("Failed to create autostart directory: " + ec.message());
+    }
+
+    std::string exec_cmd = quote_desktop_exec_arg(resolved_exe);
+    for (const auto &arg : args) {
+        exec_cmd.push_back(' ');
+        exec_cmd += quote_desktop_exec_arg(arg);
+    }
+
+    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return Result<void>::err("Failed to write autostart desktop entry: " + path.string());
+    }
+
+    ofs << "[Desktop Entry]\n"
+        << "Type=Application\n"
+        << "Version=1.0\n"
+        << "Name=v-moni\n"
+        << "Comment=Cross-platform GPU-accelerated virtual monitor manager\n"
+        << "Exec=" << exec_cmd << "\n"
+        << "Terminal=false\n"
+        << "Categories=Utility;System;\n"
+        << "X-GNOME-Autostart-enabled=true\n";
+
+    if (!ofs.good()) {
+        return Result<void>::err("Failed while writing autostart desktop entry: " + path.string());
+    }
+
+    return Result<void>::ok();
+}
+
 } // namespace vmoni::linux_backend
 
 namespace vmoni {
@@ -1477,6 +1600,7 @@ PlatformBackend create_platform_backend() {
     backend.capture = std::make_unique<linux_backend::LinuxFrameCapture>(shared_state);
     backend.input = std::make_unique<linux_backend::LinuxInputInjector>(shared_state);
     backend.launcher = std::make_unique<linux_backend::LinuxAppLauncher>(shared_state);
+    backend.startup = std::make_unique<linux_backend::LinuxStartupManager>();
     return backend;
 }
 

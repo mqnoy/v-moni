@@ -152,6 +152,17 @@ class WindowsAppLauncher final : public IAppLauncher {
     std::unordered_map<uint64_t, DisplayId> temp_primary_by_pid_;
 };
 
+class WindowsStartupManager final : public IStartupManager {
+  public:
+    WindowsStartupManager() = default;
+    ~WindowsStartupManager() override = default;
+
+    [[nodiscard]] bool is_supported() const override;
+    [[nodiscard]] bool is_enabled() const override;
+    Result<void> set_enabled(bool enable, const std::string &executable_path,
+                             const std::vector<std::string> &args = {}) override;
+};
+
 } // namespace vmoni::win32
 
 #endif // _WIN32

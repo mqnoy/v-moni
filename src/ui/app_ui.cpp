@@ -38,7 +38,9 @@ constexpr int kRefreshPresets[] = {60, 120, 144};
 
 } // namespace
 
-AppUI::AppUI(PlatformBackend &backend) : backend_(backend) {
+AppUI::AppUI(PlatformBackend &backend, AppLaunchOptions options)
+    : backend_(backend), options_(std::move(options)),
+      config_path_(options_.config_path.empty() ? ConfigStore::default_config_path() : options_.config_path) {
     std::snprintf(new_name_buf_.data(), new_name_buf_.size(), "Virtual Display 1");
 #if defined(_WIN32)
     std::snprintf(app_exec_buf_.data(), app_exec_buf_.size(), "notepad.exe");
@@ -101,10 +103,15 @@ bool AppUI::init() {
     refresh_displays();
 
     set_status("Ready", false);
+    load_and_apply_configuration();
     return true;
 }
 
 void AppUI::shutdown() {
+    if (running_) {
+        save_configuration(false, true);
+    }
+
     system_monitor_.stop();
 
     // Close all open interactive viewers and stop capture streams first.
@@ -141,6 +148,235 @@ void AppUI::shutdown() {
 void AppUI::set_status(std::string message, bool is_error) {
     status_message_ = std::move(message);
     status_is_error_ = is_error;
+}
+
+int AppUI::find_gpu_index_by_id(const std::string &gpu_id) const {
+    if (gpu_id.empty()) {
+        return 0;
+    }
+    for (size_t i = 0; i < gpus_.size(); ++i) {
+        if (gpus_[i].id == gpu_id) {
+            return static_cast<int>(i + 1);
+        }
+    }
+    return 0;
+}
+
+void AppUI::apply_ui_settings(const UiSettings &ui) {
+    if (!ui.display_name.empty()) {
+        std::snprintf(new_name_buf_.data(), new_name_buf_.size(), "%s", ui.display_name.c_str());
+    }
+    new_width_ = std::clamp(ui.width, 320, 7680);
+    new_height_ = std::clamp(ui.height, 240, 4320);
+    new_refresh_preset_ = std::clamp(ui.refresh_preset, 0, 3);
+    new_custom_refresh_hz_ = std::clamp(ui.custom_refresh_hz, 24, 500);
+    new_scale_ = std::clamp(ui.scale, 0.5f, 4.0f);
+    new_temp_primary_ = ui.temporary_primary;
+    new_display_mode_ = std::clamp(ui.display_mode, 0, 1);
+    new_gpu_idx_ = find_gpu_index_by_id(ui.preferred_gpu_id);
+
+    if (!ui.launcher_executable.empty()) {
+        std::snprintf(app_exec_buf_.data(), app_exec_buf_.size(), "%s", ui.launcher_executable.c_str());
+    }
+    std::snprintf(app_args_buf_.data(), app_args_buf_.size(), "%s", ui.launcher_args.c_str());
+    std::snprintf(app_workdir_buf_.data(), app_workdir_buf_.size(), "%s", ui.launcher_working_dir.c_str());
+    launch_temp_primary_ = ui.launcher_temp_primary;
+    launch_gpu_idx_ = find_gpu_index_by_id(ui.launcher_gpu_id);
+}
+
+AppConfig AppUI::build_current_config(bool include_current_displays) const {
+    AppConfig cfg;
+    cfg.startup = startup_cfg_;
+
+    cfg.ui_settings.display_name = std::string(new_name_buf_.data());
+    cfg.ui_settings.width = new_width_;
+    cfg.ui_settings.height = new_height_;
+    cfg.ui_settings.refresh_preset = new_refresh_preset_;
+    cfg.ui_settings.custom_refresh_hz = new_custom_refresh_hz_;
+    cfg.ui_settings.scale = new_scale_;
+    cfg.ui_settings.temporary_primary = new_temp_primary_;
+    cfg.ui_settings.display_mode = new_display_mode_;
+    if (new_gpu_idx_ > 0 && new_gpu_idx_ <= static_cast<int>(gpus_.size())) {
+        cfg.ui_settings.preferred_gpu_id = gpus_[static_cast<size_t>(new_gpu_idx_ - 1)].id;
+    }
+
+    cfg.ui_settings.launcher_executable = std::string(app_exec_buf_.data());
+    cfg.ui_settings.launcher_args = std::string(app_args_buf_.data());
+    cfg.ui_settings.launcher_working_dir = std::string(app_workdir_buf_.data());
+    cfg.ui_settings.launcher_temp_primary = launch_temp_primary_;
+    if (launch_gpu_idx_ > 0 && launch_gpu_idx_ <= static_cast<int>(gpus_.size())) {
+        cfg.ui_settings.launcher_gpu_id = gpus_[static_cast<size_t>(launch_gpu_idx_ - 1)].id;
+    }
+    if (!displays_.empty()) {
+        const int idx = std::clamp(selected_display_idx_, 0, static_cast<int>(displays_.size()) - 1);
+        cfg.ui_settings.launcher_target_display_id = displays_[static_cast<size_t>(idx)].config.id;
+    }
+
+    if (include_current_displays) {
+        for (const auto &d : displays_) {
+            cfg.display_profiles.push_back(d.config);
+        }
+    } else {
+        cfg.display_profiles = saved_display_profiles_;
+    }
+
+    cfg.app_presets = saved_app_presets_;
+    if (startup_cfg_.auto_launch_presets && !cfg.ui_settings.launcher_executable.empty()) {
+        AppLaunchPreset preset;
+        preset.name = "Startup App";
+        preset.executable = cfg.ui_settings.launcher_executable;
+        preset.args = split_args(cfg.ui_settings.launcher_args);
+        preset.working_dir = cfg.ui_settings.launcher_working_dir;
+        preset.preferred_display_id = cfg.ui_settings.launcher_target_display_id;
+        preset.set_temporary_primary = cfg.ui_settings.launcher_temp_primary;
+        preset.preferred_gpu_id = cfg.ui_settings.launcher_gpu_id;
+        if (cfg.app_presets.empty()) {
+            cfg.app_presets.push_back(std::move(preset));
+        } else {
+            cfg.app_presets[0] = std::move(preset);
+        }
+    }
+
+    return cfg;
+}
+
+void AppUI::save_configuration(bool sync_startup, bool silent) {
+    // On explicit save (sync_startup == true), always persist the exact current displays list.
+    // On automatic shutdown save (sync_startup == false), update display profiles if displays are
+    // currently active, otherwise preserve previously saved profiles.
+    const bool use_current_displays = sync_startup || !displays_.empty();
+    const AppConfig cfg = build_current_config(use_current_displays);
+    saved_display_profiles_ = cfg.display_profiles;
+    saved_app_presets_ = cfg.app_presets;
+
+    const auto save_res = ConfigStore::save_to_file(config_path_, cfg);
+    if (!save_res.is_ok()) {
+        if (!silent) {
+            set_status("Failed to save configuration: " + save_res.error(), true);
+        }
+        return;
+    }
+
+    if (sync_startup && backend_.startup && backend_.startup->is_supported()) {
+        const auto startup_res =
+            backend_.startup->set_enabled(startup_cfg_.run_at_startup, options_.executable_path, {"--autostart"});
+        if (!startup_res.is_ok()) {
+            if (!silent) {
+                set_status("Saved config, but startup registration failed: " + startup_res.error(), true);
+            }
+            return;
+        }
+        startup_registered_ = backend_.startup->is_enabled();
+    }
+
+    if (!silent) {
+        if (sync_startup && startup_cfg_.run_at_startup) {
+            set_status("Configuration saved & Run at Startup enabled (" + config_path_.string() + ")", false);
+        } else {
+            set_status("Configuration saved to " + config_path_.string(), false);
+        }
+    }
+}
+
+void AppUI::load_and_apply_configuration() {
+    startup_supported_ = backend_.startup && backend_.startup->is_supported();
+    startup_registered_ = startup_supported_ && backend_.startup->is_enabled();
+
+    std::error_code ec;
+    if (!std::filesystem::exists(config_path_, ec) || ec) {
+        startup_cfg_.run_at_startup = startup_registered_;
+        return;
+    }
+
+    auto load_res = ConfigStore::load_from_file(config_path_);
+    if (!load_res.is_ok()) {
+        set_status("Failed to load saved config: " + load_res.error(), true);
+        return;
+    }
+
+    const AppConfig &cfg = load_res.value();
+    config_loaded_ = true;
+    startup_cfg_ = cfg.startup;
+    if (startup_supported_) {
+        startup_cfg_.run_at_startup = startup_registered_ || cfg.startup.run_at_startup;
+    }
+    saved_display_profiles_ = cfg.display_profiles;
+    saved_app_presets_ = cfg.app_presets;
+    apply_ui_settings(cfg.ui_settings);
+
+    const bool should_restore = options_.autostart || startup_cfg_.auto_restore_displays;
+    if (!should_restore || saved_display_profiles_.empty() || !backend_.display) {
+        set_status("Loaded saved configuration", false);
+        return;
+    }
+
+    uint32_t restored_count = 0;
+    for (const auto &profile : saved_display_profiles_) {
+        auto create_res = backend_.display->create_display(profile);
+        if (create_res.is_ok()) {
+            ++restored_count;
+            const auto &created = create_res.value();
+            ResolutionDraft draft{};
+            draft.width = static_cast<int>(created.config.resolution.width);
+            draft.height = static_cast<int>(created.config.resolution.height);
+            draft.refresh_hz = static_cast<int>(created.config.resolution.refresh_hz);
+            draft.scale = created.config.resolution.scale;
+            edit_drafts_[created.config.id] = draft;
+
+            if (created.config.id.rfind("vdisp-", 0) == 0) {
+                const uint32_t num = static_cast<uint32_t>(std::strtoul(created.config.id.substr(6).c_str(), nullptr, 10));
+                if (num >= display_counter_) {
+                    display_counter_ = num + 1;
+                }
+            }
+        }
+    }
+
+    refresh_displays();
+
+    if (!cfg.ui_settings.launcher_target_display_id.empty()) {
+        for (size_t i = 0; i < displays_.size(); ++i) {
+            if (displays_[i].config.id == cfg.ui_settings.launcher_target_display_id) {
+                selected_display_idx_ = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
+    if (startup_cfg_.auto_open_viewers) {
+        const auto snapshot = displays_;
+        for (const auto &d : snapshot) {
+            toggle_viewer(d);
+        }
+    }
+
+    if (startup_cfg_.auto_launch_presets && backend_.launcher && !displays_.empty()) {
+        for (const auto &preset : saved_app_presets_) {
+            if (preset.executable.empty()) {
+                continue;
+            }
+            LaunchRequest req{};
+            req.executable = preset.executable;
+            req.args = preset.args;
+            req.working_dir = preset.working_dir;
+            req.target_display = preset.preferred_display_id;
+            if (req.target_display.empty()) {
+                req.target_display = displays_[0].config.id;
+            }
+            req.set_temporary_primary = preset.set_temporary_primary;
+            req.preferred_gpu_id = preset.preferred_gpu_id;
+            auto lres = backend_.launcher->launch(req);
+            if (lres.is_ok()) {
+                launched_processes_.push_back(lres.value());
+            }
+        }
+    }
+
+    if (restored_count > 0) {
+        set_status(std::string(options_.autostart ? "Autostart: restored " : "Restored ") +
+                       std::to_string(restored_count) + " virtual display(s) from saved configuration",
+                   false);
+    }
 }
 
 void AppUI::run_preflight() {
@@ -608,6 +844,8 @@ void AppUI::render_imgui_dashboard() {
 
             ImGui::TableSetColumnIndex(1);
             render_imgui_display_list_section();
+            ImGui::Spacing();
+            render_imgui_startup_config_section();
 
             ImGui::EndTable();
         }
@@ -959,6 +1197,45 @@ void AppUI::render_imgui_display_list_section() {
     skeuo::EndRackModule();
 }
 
+void AppUI::render_imgui_startup_config_section() {
+    const bool active_led = startup_registered_ || startup_cfg_.auto_restore_displays;
+    const ImU32 led_col = startup_registered_ ? skeuo::Palette::LedGreen : skeuo::Palette::LedCyan;
+    if (skeuo::BeginRackModule("StartupConfigRack", "Startup & Configuration", ImVec2(0, 0), led_col, active_led)) {
+        ImGui::BeginDisabled(!startup_supported_);
+        ImGui::Checkbox("Run at System Startup", &startup_cfg_.run_at_startup);
+        ImGui::EndDisabled();
+        if (!startup_supported_) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("(unsupported in this environment)");
+        }
+
+        ImGui::Checkbox("Restore Virtual Displays on Launch", &startup_cfg_.auto_restore_displays);
+        ImGui::Checkbox("Auto-Open Interactive Viewers on Restore", &startup_cfg_.auto_open_viewers);
+        ImGui::Checkbox("Auto-Launch Saved App on Restore", &startup_cfg_.auto_launch_presets);
+
+        ImGui::Spacing();
+        if (skeuo::TactileButton("Save Configuration", ImVec2(190.0f, 30.0f), IM_COL32(38, 128, 78, 255))) {
+            save_configuration(true, false);
+        }
+        ImGui::SameLine();
+        if (skeuo::TactileButton("Reload Saved", ImVec2(130.0f, 30.0f), IM_COL32(50, 58, 70, 255))) {
+            load_and_apply_configuration();
+        }
+
+        ImGui::TextDisabled("Config: %s", config_path_.string().c_str());
+        if (startup_supported_ && backend_.startup) {
+            const auto entry_path = backend_.startup->startup_entry_path();
+            if (!entry_path.empty()) {
+                ImGui::TextDisabled("Startup: %s (%s)", entry_path.string().c_str(),
+                                    startup_registered_ ? "Enabled" : "Disabled");
+            } else {
+                ImGui::TextDisabled("Startup: %s", startup_registered_ ? "Enabled" : "Disabled");
+            }
+        }
+    }
+    skeuo::EndRackModule();
+}
+
 void AppUI::render_imgui_app_launcher_section() {
     if (skeuo::BeginRackModule("AppLauncherRack", "Application Launcher", ImVec2(0, 0),
                                displays_.empty() ? skeuo::Palette::LedOff : skeuo::Palette::LedAmber,
@@ -1047,6 +1324,7 @@ void AppUI::render_imgui_preflight_section() {}
 void AppUI::render_imgui_system_monitor_section() {}
 void AppUI::render_imgui_display_creator_section() {}
 void AppUI::render_imgui_display_list_section() {}
+void AppUI::render_imgui_startup_config_section() {}
 void AppUI::render_imgui_app_launcher_section() {}
 
 #endif // VMONI_USE_IMGUI_SDL3
@@ -1190,6 +1468,8 @@ void AppUI::render_fallback_dashboard() {
     add_button(480.0f, y, 175.0f, 26.0f, "Toggle Temp Primary", "toggle_launch_primary");
     add_button(665.0f, y, 180.0f, 26.0f, "[L] Launch on Selected", "launch_app", {42, 96, 145, 255},
                {105, 175, 240, 255});
+    add_button(855.0f, y, 130.0f, 26.0f, "Save Config", "save_config", {36, 110, 74, 255}, {90, 200, 135, 255});
+    add_button(995.0f, y, 105.0f, 26.0f, startup_cfg_.run_at_startup ? "Startup:ON" : "Startup:OFF", "toggle_startup");
     y += 36.0f;
 
     for (const auto &proc : launched_processes_) {
@@ -1321,6 +1601,11 @@ void AppUI::execute_fallback_action(const std::string &action_id) {
         launch_temp_primary_ = !launch_temp_primary_;
     } else if (action_id == "launch_app") {
         launch_application();
+    } else if (action_id == "save_config") {
+        save_configuration(true, false);
+    } else if (action_id == "toggle_startup") {
+        startup_cfg_.run_at_startup = !startup_cfg_.run_at_startup;
+        save_configuration(true, false);
     } else if (action_id.rfind("toggle_viewer:", 0) == 0) {
         const DisplayId id = action_id.substr(std::strlen("toggle_viewer:"));
         for (const auto &d : displays_) {

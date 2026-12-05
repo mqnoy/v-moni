@@ -110,6 +110,18 @@ class MacOSAppLauncher final : public IAppLauncher {
     std::unordered_map<uint64_t, DisplayId> temp_primary_by_pid_;
 };
 
+class MacOSStartupManager final : public IStartupManager {
+  public:
+    MacOSStartupManager() = default;
+    ~MacOSStartupManager() override = default;
+
+    [[nodiscard]] bool is_supported() const override;
+    [[nodiscard]] bool is_enabled() const override;
+    Result<void> set_enabled(bool enable, const std::string &executable_path,
+                             const std::vector<std::string> &args = {}) override;
+    [[nodiscard]] std::filesystem::path startup_entry_path() const override;
+};
+
 } // namespace vmoni::macos
 
 #endif // __APPLE__

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/config.hpp"
 #include "core/system_monitor.hpp"
 #include "platform/interfaces.hpp"
 #include "ui/viewer_window.hpp"
@@ -8,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -15,9 +17,15 @@
 
 namespace vmoni::ui {
 
+struct AppLaunchOptions {
+    bool autostart = false;
+    std::filesystem::path config_path;
+    std::string executable_path;
+};
+
 class AppUI {
   public:
-    explicit AppUI(PlatformBackend &backend);
+    explicit AppUI(PlatformBackend &backend, AppLaunchOptions options = {});
     ~AppUI();
 
     AppUI(const AppUI &) = delete;
@@ -78,12 +86,19 @@ class AppUI {
     void set_status(std::string message, bool is_error = false);
     [[nodiscard]] static std::vector<std::string> split_args(const std::string &raw);
 
+    void load_and_apply_configuration();
+    void save_configuration(bool sync_startup, bool silent = false);
+    [[nodiscard]] AppConfig build_current_config(bool include_current_displays) const;
+    void apply_ui_settings(const UiSettings &ui);
+    [[nodiscard]] int find_gpu_index_by_id(const std::string &gpu_id) const;
+
     // Dear ImGui dashboard rendering (active when VMONI_USE_IMGUI_SDL3 == 1)
     void render_imgui_dashboard();
     void render_imgui_preflight_section();
     void render_imgui_system_monitor_section();
     void render_imgui_display_creator_section();
     void render_imgui_display_list_section();
+    void render_imgui_startup_config_section();
     void render_imgui_app_launcher_section();
 
     // SDL3 native fallback dashboard (active when Dear ImGui SDL3 backend headers are absent)
@@ -93,6 +108,8 @@ class AppUI {
     void execute_fallback_action(const std::string &action_id);
 
     PlatformBackend &backend_;
+    AppLaunchOptions options_;
+    std::filesystem::path config_path_;
 
     SDL_Window *window_ = nullptr;
     SDL_Renderer *renderer_ = nullptr;
@@ -139,6 +156,14 @@ class AppUI {
     std::array<float, 60> ram_history_{};
     std::array<float, 60> gpu_history_{};
     size_t history_offset_ = 0;
+
+    // Startup & persistent configuration state
+    StartupConfig startup_cfg_;
+    std::vector<DisplayConfig> saved_display_profiles_;
+    std::vector<AppLaunchPreset> saved_app_presets_;
+    bool startup_supported_ = false;
+    bool startup_registered_ = false;
+    bool config_loaded_ = false;
 
     // Fallback UI clickable buttons rebuilt each frame
     std::vector<FallbackButton> fallback_buttons_;

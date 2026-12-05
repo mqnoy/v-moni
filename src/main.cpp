@@ -6,6 +6,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <string>
 
 namespace {
 
@@ -52,6 +54,13 @@ class DisplayCleanupGuard {
 } // namespace
 
 int main(int argc, char **argv) {
+    vmoni::ui::AppLaunchOptions launch_options{};
+    if (argc > 0 && argv[0] != nullptr && argv[0][0] != '\0') {
+        std::error_code ec;
+        const auto canon = std::filesystem::weakly_canonical(argv[0], ec);
+        launch_options.executable_path = (!ec && !canon.empty()) ? canon.string() : std::string(argv[0]);
+    }
+
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
             std::printf("v-moni 0.1.0\n");
@@ -59,8 +68,13 @@ int main(int argc, char **argv) {
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             std::printf("v-moni — Cross-platform GPU-accelerated virtual monitor\n"
-                        "Usage: vmoni [--version] [--help]\n");
+                        "Usage: vmoni [--version] [--help] [--autostart] [--config <path>]\n");
             return 0;
+        }
+        if (std::strcmp(argv[i], "--autostart") == 0) {
+            launch_options.autostart = true;
+        } else if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            launch_options.config_path = argv[++i];
         }
     }
 
@@ -76,7 +90,7 @@ int main(int argc, char **argv) {
     vmoni::PlatformBackend backend = vmoni::create_platform_backend();
     DisplayCleanupGuard display_cleanup(backend);
 
-    vmoni::ui::AppUI app_ui(backend);
+    vmoni::ui::AppUI app_ui(backend, std::move(launch_options));
     if (!app_ui.init()) {
         std::fprintf(stderr, "[v-moni] Failed to initialize UI: %s\n", SDL_GetError());
         return 1;

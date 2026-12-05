@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Cross-platform OS run-at-startup registration via `IStartupManager` (`LinuxStartupManager` using XDG autostart `.desktop`, `WindowsStartupManager` using `HKCU\...\Run`, `MacOSStartupManager` using `~/Library/LaunchAgents/com.vmoni.app.plist`).
+- Persistent UI settings (`UiSettings`) and startup automation options (`StartupConfig`: `run_at_startup`, `auto_restore_displays`, `auto_open_viewers`, `auto_launch_presets`) in `AppConfig` (schema v2, backward-compatible with v1).
+- `ConfigStore::default_config_path()` for platform-standard configuration storage.
+- CLI flags `--autostart` and `--config <path>` in `vmoni`.
+- **Startup & Configuration** rack module in the Dear ImGui dashboard (and **Save Config** / **Startup** controls in the SDL3 fallback UI) with automatic restoration of saved displays and settings on launch and automatic settings save on exit.
+- Catch2 unit tests for `UiSettings`, `StartupConfig`, `DisplayConfig::mode`/`preferred_gpu_id` serialization, and `ConfigStore::default_config_path()`.
+
+### Changed
+- Extended `DisplayConfig` and `AppLaunchPreset` JSON serialization in `ConfigStore` to persist `preferred_gpu_id` and `mode`.
+- Linked `advapi32` for `vmoni_platform` on Windows builds to support Registry startup entries.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added
