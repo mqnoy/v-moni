@@ -2,6 +2,6 @@
 
 namespace vmoni {
 
-std::string_view version() noexcept { return "0.2.0"; }
+std::string_view version() noexcept { return "0.3.0"; }
 
 } // namespace vmoni
