@@ -24,7 +24,7 @@ jobs:
             triplet: x64-linux
           - name: Windows (MSVC + vcpkg)
             os: windows-latest
-            generator: Visual Studio 17 2022
+            generator: ""
             triplet: x64-windows
           - name: macOS (Xcode Clang + vcpkg)
             os: macos-latest
@@ -40,6 +40,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            autoconf \
+            autoconf-archive \
+            automake \
+            libtool \
             ninja-build \
             pkg-config \
             libwayland-dev \
@@ -89,7 +93,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cmake -B build -G "${{ matrix.generator }}" -A x64 `
+          cmake -B build -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" `
             -DVMONI_BUILD_TESTS=ON `
