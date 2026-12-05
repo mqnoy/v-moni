@@ -234,7 +234,7 @@ TEST_CASE("InputRouter detects global escape hotkey (Right Ctrl + Alt)", "[input
 
 TEST_CASE("ConfigStore serializes and deserializes JSON cleanly", "[config]") {
     AppConfig original;
-    original.schema_version = 1;
+    original.schema_version = 2;
     original.max_displays = 3;
     original.display_profiles = {
         DisplayConfig{
@@ -242,12 +242,16 @@ TEST_CASE("ConfigStore serializes and deserializes JSON cleanly", "[config]") {
             .name = "Gaming QHD",
             .resolution = Resolution{2560, 1440, 120, 1.0f},
             .temporary_primary = true,
+            .preferred_gpu_id = "/dev/dri/renderD128",
+            .mode = DisplayMode::IsolatedApp,
         },
         DisplayConfig{
             .id = "work-2",
             .name = "4K Editing",
             .resolution = Resolution{3840, 2160, 60, 1.5f},
             .temporary_primary = false,
+            .preferred_gpu_id = "",
+            .mode = DisplayMode::ExtendedOS,
         },
     };
     original.app_presets = {
@@ -258,7 +262,31 @@ TEST_CASE("ConfigStore serializes and deserializes JSON cleanly", "[config]") {
             .working_dir = "/tmp",
             .preferred_display_id = "gaming-1",
             .set_temporary_primary = true,
+            .preferred_gpu_id = "/dev/dri/renderD128",
         },
+    };
+    original.ui_settings = UiSettings{
+        .display_name = "Studio Display",
+        .width = 2560,
+        .height = 1440,
+        .refresh_preset = 1,
+        .custom_refresh_hz = 120,
+        .scale = 1.25f,
+        .temporary_primary = true,
+        .display_mode = 1,
+        .preferred_gpu_id = "/dev/dri/renderD128",
+        .launcher_executable = "/usr/bin/vkcube",
+        .launcher_args = "--present_mode 1",
+        .launcher_working_dir = "/tmp",
+        .launcher_temp_primary = true,
+        .launcher_gpu_id = "/dev/dri/renderD128",
+        .launcher_target_display_id = "gaming-1",
+    };
+    original.startup = StartupConfig{
+        .run_at_startup = true,
+        .auto_restore_displays = true,
+        .auto_open_viewers = true,
+        .auto_launch_presets = true,
     };
 
     const std::string json_str = ConfigStore::to_json_string(original);
@@ -266,16 +294,15 @@ TEST_CASE("ConfigStore serializes and deserializes JSON cleanly", "[config]") {
     REQUIRE(parsed.is_ok());
 
     const auto &cfg = parsed.value();
-    REQUIRE(cfg.schema_version == 1);
+    REQUIRE(cfg.schema_version == 2);
     REQUIRE(cfg.max_displays == 3);
     REQUIRE(cfg.display_profiles.size() == 2);
-    REQUIRE(cfg.display_profiles[0].id == "gaming-1");
-    REQUIRE(cfg.display_profiles[0].name == "Gaming QHD");
-    REQUIRE(cfg.display_profiles[0].resolution == Resolution{2560, 1440, 120, 1.0f});
-    REQUIRE(cfg.display_profiles[0].temporary_primary == true);
-    REQUIRE(cfg.display_profiles[1].resolution == Resolution{3840, 2160, 60, 1.5f});
+    REQUIRE(cfg.display_profiles[0] == original.display_profiles[0]);
+    REQUIRE(cfg.display_profiles[1] == original.display_profiles[1]);
     REQUIRE(cfg.app_presets.size() == 1);
     REQUIRE(cfg.app_presets[0] == original.app_presets[0]);
+    REQUIRE(cfg.ui_settings == original.ui_settings);
+    REQUIRE(cfg.startup == original.startup);
 }
 
 TEST_CASE("ConfigStore rejects malformed JSON and invalid fields", "[config]") {
@@ -284,6 +311,14 @@ TEST_CASE("ConfigStore rejects malformed JSON and invalid fields", "[config]") {
     REQUIRE(ConfigStore::from_json_string(R"({"max_displays": 0})").is_err());
     REQUIRE(ConfigStore::from_json_string(R"({"display_profiles": "wrong"})").is_err());
     REQUIRE(ConfigStore::from_json_string(R"({"app_presets": [123]})").is_err());
+    REQUIRE(ConfigStore::from_json_string(R"({"ui_settings": 42})").is_err());
+    REQUIRE(ConfigStore::from_json_string(R"({"startup": []})").is_err());
+}
+
+TEST_CASE("ConfigStore::default_config_path returns a valid config.json path", "[config]") {
+    const auto path = ConfigStore::default_config_path();
+    REQUIRE_FALSE(path.empty());
+    REQUIRE((path.filename() == "config.json" || path.filename() == "v-moni-config.json"));
 }
 
 TEST_CASE("ConfigStore saves and loads config files on disk", "[config]") {

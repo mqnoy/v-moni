@@ -1264,6 +1264,79 @@ Result<void> WindowsAppLauncher::terminate(uint64_t pid) {
     return Result<void>::ok();
 }
 
+bool WindowsStartupManager::is_supported() const { return true; }
+
+bool WindowsStartupManager::is_enabled() const {
+    constexpr const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr const wchar_t *kValueName = L"v-moni";
+    DWORD type = 0;
+    DWORD size = 0;
+    const LONG status = RegGetValueW(HKEY_CURRENT_USER, kRunKey, kValueName, RRF_RT_REG_SZ, &type, nullptr, &size);
+    return status == ERROR_SUCCESS && size > sizeof(wchar_t);
+}
+
+Result<void> WindowsStartupManager::set_enabled(bool enable, const std::string &executable_path,
+                                                const std::vector<std::string> &args) {
+    constexpr const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr const wchar_t *kValueName = L"v-moni";
+
+    HKEY key = nullptr;
+    const LONG open_status =
+        RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &key);
+    if (open_status != ERROR_SUCCESS) {
+        return Result<void>::err("Failed to open HKCU Run registry key (code " + std::to_string(open_status) + ")");
+    }
+
+    if (!enable) {
+        const LONG del_status = RegDeleteValueW(key, kValueName);
+        RegCloseKey(key);
+        if (del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND) {
+            return Result<void>::err("Failed to remove startup registry value (code " + std::to_string(del_status) +
+                                     ")");
+        }
+        return Result<void>::ok();
+    }
+
+    std::wstring exe_w;
+    if (executable_path.empty()) {
+        std::array<wchar_t, MAX_PATH> module_buf{};
+        const DWORD len = GetModuleFileNameW(nullptr, module_buf.data(), static_cast<DWORD>(module_buf.size()));
+        if (len > 0 && len < module_buf.size()) {
+            exe_w.assign(module_buf.data(), len);
+        }
+    } else {
+        const int needed = MultiByteToWideChar(CP_UTF8, 0, executable_path.c_str(), -1, nullptr, 0);
+        if (needed > 1) {
+            exe_w.resize(static_cast<size_t>(needed - 1));
+            MultiByteToWideChar(CP_UTF8, 0, executable_path.c_str(), -1, exe_w.data(), needed);
+        }
+    }
+
+    if (exe_w.empty()) {
+        RegCloseKey(key);
+        return Result<void>::err("Cannot resolve v-moni executable path for startup registration");
+    }
+
+    std::wstring cmd = L"\"" + exe_w + L"\"";
+    for (const auto &arg : args) {
+        const int needed = MultiByteToWideChar(CP_UTF8, 0, arg.c_str(), -1, nullptr, 0);
+        if (needed > 1) {
+            std::wstring arg_w(static_cast<size_t>(needed - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, arg.c_str(), -1, arg_w.data(), needed);
+            cmd += L" \"" + arg_w + L"\"";
+        }
+    }
+
+    const DWORD bytes = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+    const LONG set_status =
+        RegSetValueExW(key, kValueName, 0, REG_SZ, reinterpret_cast<const BYTE *>(cmd.c_str()), bytes);
+    RegCloseKey(key);
+    if (set_status != ERROR_SUCCESS) {
+        return Result<void>::err("Failed to write startup registry value (code " + std::to_string(set_status) + ")");
+    }
+    return Result<void>::ok();
+}
+
 } // namespace vmoni::win32
 
 namespace vmoni {
@@ -1275,12 +1348,14 @@ PlatformBackend create_platform_backend() {
     auto capture = std::make_unique<win32::WindowsFrameCapture>(shared);
     auto input = std::make_unique<win32::WindowsInputInjector>(shared);
     auto launcher = std::make_unique<win32::WindowsAppLauncher>(shared, display_raw);
+    auto startup = std::make_unique<win32::WindowsStartupManager>();
 
     return PlatformBackend{
         .display = std::move(display),
         .capture = std::move(capture),
         .input = std::move(input),
         .launcher = std::move(launcher),
+        .startup = std::move(startup),
     };
 }
 

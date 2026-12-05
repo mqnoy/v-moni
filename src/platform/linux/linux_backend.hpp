@@ -2,6 +2,7 @@
 
 #include "platform/interfaces.hpp"
 
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,6 +66,21 @@ class LinuxAppLauncher final : public IAppLauncher {
 
   private:
     std::shared_ptr<LinuxBackendState> state_;
+};
+
+class LinuxStartupManager final : public IStartupManager {
+  public:
+    explicit LinuxStartupManager(std::filesystem::path desktop_file_override = {});
+    ~LinuxStartupManager() override = default;
+
+    [[nodiscard]] bool is_supported() const override;
+    [[nodiscard]] bool is_enabled() const override;
+    Result<void> set_enabled(bool enable, const std::string &executable_path,
+                             const std::vector<std::string> &args = {}) override;
+    [[nodiscard]] std::filesystem::path startup_entry_path() const override;
+
+  private:
+    std::filesystem::path desktop_file_override_;
 };
 
 } // namespace vmoni::linux_backend

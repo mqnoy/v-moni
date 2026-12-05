@@ -12,13 +12,16 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <signal.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <thread>
 #include <utility>
 
@@ -1174,6 +1177,93 @@ Result<void> MacOSAppLauncher::terminate(uint64_t pid) {
     return Result<void>::ok();
 }
 
+std::filesystem::path MacOSStartupManager::startup_entry_path() const {
+    if (const char *home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        return std::filesystem::path(home) / "Library" / "LaunchAgents" / "com.vmoni.app.plist";
+    }
+    return {};
+}
+
+bool MacOSStartupManager::is_supported() const { return !startup_entry_path().empty(); }
+
+bool MacOSStartupManager::is_enabled() const {
+    const auto path = startup_entry_path();
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(path, ec) && !ec;
+}
+
+Result<void> MacOSStartupManager::set_enabled(bool enable, const std::string &executable_path,
+                                              const std::vector<std::string> &args) {
+    const auto path = startup_entry_path();
+    if (path.empty()) {
+        return Result<void>::err("Cannot determine macOS LaunchAgents directory (HOME unset)");
+    }
+
+    if (!enable) {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            std::filesystem::remove(path, ec);
+            if (ec) {
+                return Result<void>::err("Failed to remove LaunchAgent plist: " + ec.message());
+            }
+        }
+        return Result<void>::ok();
+    }
+
+    std::string resolved_exe = executable_path;
+    if (resolved_exe.empty()) {
+        uint32_t size = 0;
+        _NSGetExecutablePath(nullptr, &size);
+        if (size > 0) {
+            std::string buf(size, '\0');
+            if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+                resolved_exe = std::filesystem::weakly_canonical(buf.c_str()).string();
+            }
+        }
+    }
+    if (resolved_exe.empty()) {
+        return Result<void>::err("Cannot resolve v-moni executable path for LaunchAgent");
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return Result<void>::err("Failed to create LaunchAgents directory: " + ec.message());
+    }
+
+    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return Result<void>::err("Failed to write LaunchAgent plist: " + path.string());
+    }
+
+    ofs << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        << "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        << "<plist version=\"1.0\">\n"
+        << "<dict>\n"
+        << "  <key>Label</key>\n"
+        << "  <string>com.vmoni.app</string>\n"
+        << "  <key>ProgramArguments</key>\n"
+        << "  <array>\n"
+        << "    <string>" << resolved_exe << "</string>\n";
+    for (const auto &arg : args) {
+        ofs << "    <string>" << arg << "</string>\n";
+    }
+    ofs << "  </array>\n"
+        << "  <key>RunAtLoad</key>\n"
+        << "  <true/>\n"
+        << "</dict>\n"
+        << "</plist>\n";
+
+    if (!ofs.good()) {
+        return Result<void>::err("Failed while writing LaunchAgent plist: " + path.string());
+    }
+    return Result<void>::ok();
+}
+
 } // namespace vmoni::macos
 
 namespace vmoni {
@@ -1185,12 +1275,14 @@ PlatformBackend create_platform_backend() {
     auto capture = std::make_unique<macos::MacOSFrameCapture>(shared);
     auto input = std::make_unique<macos::MacOSInputInjector>(shared);
     auto launcher = std::make_unique<macos::MacOSAppLauncher>(shared, display_raw);
+    auto startup = std::make_unique<macos::MacOSStartupManager>();
 
     return PlatformBackend{
         .display = std::move(display),
         .capture = std::move(capture),
         .input = std::move(input),
         .launcher = std::move(launcher),
+        .startup = std::move(startup),
     };
 }
 

@@ -3,6 +3,7 @@
 #include "core/result.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,8 @@ struct DisplayConfig {
     bool temporary_primary = false;
     std::string preferred_gpu_id; // Empty = Auto
     DisplayMode mode = DisplayMode::IsolatedApp;
+
+    bool operator==(const DisplayConfig &) const = default;
 };
 
 enum class DisplayState { Stopped, Starting, Running, Error };
@@ -179,11 +182,23 @@ class IAppLauncher {
     virtual Result<void> terminate(uint64_t pid) = 0;
 };
 
+class IStartupManager {
+  public:
+    virtual ~IStartupManager() = default;
+
+    [[nodiscard]] virtual bool is_supported() const = 0;
+    [[nodiscard]] virtual bool is_enabled() const = 0;
+    virtual Result<void> set_enabled(bool enable, const std::string &executable_path,
+                                     const std::vector<std::string> &args = {}) = 0;
+    [[nodiscard]] virtual std::filesystem::path startup_entry_path() const { return {}; }
+};
+
 struct PlatformBackend {
     std::unique_ptr<IVirtualDisplay> display;
     std::unique_ptr<IFrameCapture> capture;
     std::unique_ptr<IInputInjector> input;
     std::unique_ptr<IAppLauncher> launcher;
+    std::unique_ptr<IStartupManager> startup;
 };
 
 PlatformBackend create_platform_backend();
