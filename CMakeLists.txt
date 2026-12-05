@@ -120,7 +120,7 @@ if(VMONI_PLATFORM_SOURCES)
             endif()
         endif()
     elseif(WIN32)
-        target_link_libraries(vmoni_platform PRIVATE d3d11 dxgi user32 gdi32 advapi32)
+        target_link_libraries(vmoni_platform PRIVATE d3d11 dxgi user32 gdi32 advapi32 setupapi shell32)
     elseif(APPLE)
         target_link_libraries(vmoni_platform PRIVATE
             "-framework CoreGraphics"
