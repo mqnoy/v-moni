@@ -44,6 +44,7 @@ jobs:
             libxtst-dev \
             libasound2-dev \
             libpulse-dev \
+            libpipewire-0.3-dev \
             libdbus-1-dev \
             libudev-dev
 
@@ -148,31 +149,31 @@ jobs:
           Get-ChildItem "build/Release/*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
           Copy-Item "docs/DESIGN.md" "$stage/DESIGN.md"
 
-          @"
-          v-moni Windows Virtual Display Driver (IddCx VDD) Setup
-          =======================================================
-          v-moni uses an open-source IddCx Virtual Display Driver (e.g. SudoVDA or Virtual-Display-Driver)
-          to expose hardware-accelerated virtual displays to Windows 10/11.
+          @'
+v-moni Windows Virtual Display Driver (IddCx VDD) Setup
+=======================================================
+v-moni uses an open-source IddCx Virtual Display Driver (e.g. SudoVDA or Virtual-Display-Driver)
+to expose hardware-accelerated virtual displays to Windows 10/11.
 
-          1. Install a signed open-source IddCx VDD driver with Administrator privileges.
-          2. Launch vmoni.exe and verify the Pre-Flight Check panel shows VDD + D3D11/DXGI ready.
-          "@ | Set-Content -Encoding UTF8 "$stage/README-VDD.txt"
+1. Install a signed open-source IddCx VDD driver with Administrator privileges.
+2. Launch vmoni.exe and verify the Pre-Flight Check panel shows VDD + D3D11/DXGI ready.
+'@ | Set-Content -Encoding UTF8 "$stage/README-VDD.txt"
 
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/v-moni-windows-x86_64.zip" -Force
 
           if (Get-Command makensis -ErrorAction SilentlyContinue) {
             @"
-            OutFile "dist\v-moni-windows-x86_64-setup.exe"
-            InstallDir "`$PROGRAMFILES64\v-moni"
-            RequestExecutionLevel admin
-            Page directory
-            Page instfiles
-            Section "Install"
-              SetOutPath "`$INSTDIR"
-              File /r "dist\v-moni-windows-x86_64\*.*"
-              CreateShortcut "`$SMPROGRAMS\v-moni.lnk" "`$INSTDIR\vmoni.exe"
-            SectionEnd
-            "@ | Set-Content -Encoding ASCII "installer.nsi"
+OutFile "dist\v-moni-windows-x86_64-setup.exe"
+InstallDir "`$PROGRAMFILES64\v-moni"
+RequestExecutionLevel admin
+Page directory
+Page instfiles
+Section "Install"
+  SetOutPath "`$INSTDIR"
+  File /r "dist\v-moni-windows-x86_64\*.*"
+  CreateShortcut "`$SMPROGRAMS\v-moni.lnk" "`$INSTDIR\vmoni.exe"
+SectionEnd
+"@ | Set-Content -Encoding ASCII "installer.nsi"
             makensis installer.nsi
           }
 
