@@ -73,6 +73,7 @@ if(VMONI_PLATFORM_SOURCES)
             if(WAYLAND_SERVER_FOUND)
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_WAYLAND=1)
                 target_include_directories(vmoni_platform PRIVATE ${WAYLAND_SERVER_INCLUDE_DIRS})
+                target_link_directories(vmoni_platform PRIVATE ${WAYLAND_SERVER_LIBRARY_DIRS})
                 target_link_libraries(vmoni_platform PRIVATE ${WAYLAND_SERVER_LIBRARIES})
             endif()
             if(WLROOTS_FOUND AND WAYLAND_PROTOCOLS_FOUND AND WAYLAND_SCANNER_EXECUTABLE)
@@ -93,6 +94,11 @@ if(VMONI_PLATFORM_SOURCES)
                     ${XKBCOMMON_INCLUDE_DIRS}
                     ${PIXMAN_INCLUDE_DIRS}
                 )
+                target_link_directories(vmoni_platform PRIVATE
+                    ${WLROOTS_LIBRARY_DIRS}
+                    ${XKBCOMMON_LIBRARY_DIRS}
+                    ${PIXMAN_LIBRARY_DIRS}
+                )
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_WLROOTS=1 WLR_USE_UNSTABLE=1)
                 target_link_libraries(vmoni_platform PRIVATE
                     ${WLROOTS_LIBRARIES}
@@ -103,11 +109,13 @@ if(VMONI_PLATFORM_SOURCES)
             if(LIBDRM_FOUND)
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_LIBDRM=1)
                 target_include_directories(vmoni_platform PRIVATE ${LIBDRM_INCLUDE_DIRS})
+                target_link_directories(vmoni_platform PRIVATE ${LIBDRM_LIBRARY_DIRS})
                 target_link_libraries(vmoni_platform PRIVATE ${LIBDRM_LIBRARIES})
             endif()
             if(GIO_FOUND AND PIPEWIRE_FOUND)
                 target_compile_definitions(vmoni_platform PRIVATE VMONI_HAS_GNOME_PIPEWIRE=1)
                 target_include_directories(vmoni_platform PRIVATE ${GIO_INCLUDE_DIRS} ${PIPEWIRE_INCLUDE_DIRS})
+                target_link_directories(vmoni_platform PRIVATE ${GIO_LIBRARY_DIRS} ${PIPEWIRE_LIBRARY_DIRS})
                 target_link_libraries(vmoni_platform PRIVATE ${GIO_LIBRARIES} ${PIPEWIRE_LIBRARIES})
             endif()
         endif()
